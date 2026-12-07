@@ -1,0 +1,30 @@
+[Unit]
+Description=Jarvis Personal Autonomous AI Agent OS (24/7 Core Daemon)
+After=network-online.target postgresql.service
+Wants=network-online.target
+Requires=postgresql.service
+
+[Service]
+Type=simple
+# Replace YOUR_LINUX_USER with your server username before installing to /etc/systemd/system/
+User=YOUR_LINUX_USER
+Group=YOUR_LINUX_USER
+WorkingDirectory=/home/YOUR_LINUX_USER/jarvis
+EnvironmentFile=-/home/YOUR_LINUX_USER/jarvis/.env
+Environment="PYTHONUNBUFFERED=1"
+ExecStart=/home/YOUR_LINUX_USER/jarvis/.venv/bin/python3 /home/YOUR_LINUX_USER/jarvis/run_daemon.py
+Restart=always
+RestartSec=2
+TimeoutStopSec=15
+KillSignal=SIGTERM
+
+# Resource Guardrails for 4GB RAM Ubuntu PC
+MemoryMax=1G
+MemoryHigh=850M
+CPUQuota=85%
+
+StandardOutput=append:/home/YOUR_LINUX_USER/jarvis/logs/systemd-stdout.log
+StandardError=append:/home/YOUR_LINUX_USER/jarvis/logs/systemd-stderr.log
+
+[Install]
+WantedBy=multi-user.target

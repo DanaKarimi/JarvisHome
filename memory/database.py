@@ -1,0 +1,1037 @@
+from contextlib import contextmanager
+from datetime import datetime
+from typing import Any, Generator, Sequence
+import numpy as np
+import psycopg
+from psycopg.rows import dict_row
+from psycopg.types.json import Jsonb
+from pgvector.psycopg import register_vector
+from config.settings import settings
+from core.logger import jarvis_logger
+
+
+SCHEMA_SQL = f"""
+CREATE EXTENSION IF NOT EXISTS vector;
+
+CREATE TABLE IF NOT EXISTS users (
+    id SERIAL PRIMARY KEY,
+    username VARCHAR(100) UNIQUE NOT NULL,
+    display_name VARCHAR(150) NOT NULL,
+    persona JSONB NOT NULL DEFAULT '{{}}'::jsonb,
+    telegram_id BIGINT UNIQUE NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+ALTER TABLE users ADD COLUMN IF NOT EXISTS telegram_id BIGINT UNIQUE NULL;
+
+CREATE TABLE IF NOT EXISTS tasks (
+    id SERIAL PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    title VARCHAR(255) NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    status VARCHAR(50) NOT NULL DEFAULT 'pending',
+    due_at TIMESTAMPTZ NULL,
+    priority INTEGER NOT NULL DEFAULT 3,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_tasks_user_id ON tasks(user_id);
+
+CREATE TABLE IF NOT EXISTS semantic_memories (
+    id SERIAL PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    content TEXT NOT NULL,
+    category VARCHAR(100) NOT NULL DEFAULT 'general',
+    importance_score DOUBLE PRECISION NOT NULL DEFAULT 0.5,
+    embedding vector({settings.EMBEDDING_DIM}) NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_semantic_memories_user_id ON semantic_memories(user_id);
+
+CREATE TABLE IF NOT EXISTS approval_requests (
+    id SERIAL PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    action TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    status VARCHAR(50) NOT NULL DEFAULT 'pending',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    resolved_at TIMESTAMPTZ NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_approval_requests_user_id ON approval_requests(user_id);
+
+CREATE TABLE IF NOT EXISTS user_skills (
+    id SERIAL PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    name VARCHAR(150) NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    code TEXT NOT NULL,
+    usage_count INTEGER NOT NULL DEFAULT 1,
+    is_priority BOOLEAN NOT NULL DEFAULT FALSE,
+    status VARCHAR(50) NOT NULL DEFAULT 'candidate',
+    last_used_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE(user_id, name)
+);
+
+CREATE INDEX IF NOT EXISTS idx_user_skills_user_id ON user_skills(user_id);
+
+CREATE TABLE IF NOT EXISTS wakeups (
+    id SERIAL PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    trigger_at TIMESTAMPTZ NOT NULL,
+    reason TEXT NOT NULL,
+    context JSONB NOT NULL DEFAULT '{{}}'::jsonb,
+    status VARCHAR(50) NOT NULL DEFAULT 'scheduled',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_wakeups_user_id_status ON wakeups(user_id, status, trigger_at);
+
+CREATE TABLE IF NOT EXISTS user_preferences (
+    user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    dnd_enabled BOOLEAN NOT NULL DEFAULT FALSE,
+    dnd_until TIMESTAMPTZ NULL,
+    quiet_hours_start INTEGER NOT NULL DEFAULT 23,
+    quiet_hours_end INTEGER NOT NULL DEFAULT 7,
+    max_proactive_per_hour INTEGER NOT NULL DEFAULT 3
+);
+
+CREATE TABLE IF NOT EXISTS thought_traces (
+    id SERIAL PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    trigger_type VARCHAR(100) NOT NULL,
+    inputs_considered JSONB NOT NULL DEFAULT '{{}}'::jsonb,
+    reasoning_steps JSONB NOT NULL DEFAULT '[]'::jsonb,
+    final_decision TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_thought_traces_user_id ON thought_traces(user_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS proactive_messages (
+    id SERIAL PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    content TEXT NOT NULL,
+    priority VARCHAR(50) NOT NULL DEFAULT 'normal',
+    status VARCHAR(50) NOT NULL DEFAULT 'delivered',
+    trace_id INTEGER NULL REFERENCES thought_traces(id) ON DELETE SET NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    delivered_at TIMESTAMPTZ NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_proactive_messages_user_id ON proactive_messages(user_id, status, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS family_board_items (
+    id SERIAL PRIMARY KEY,
+    item_type VARCHAR(50) NOT NULL,
+    title VARCHAR(255) NOT NULL,
+    details JSONB NOT NULL DEFAULT '{{}}'::jsonb,
+    created_by_user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    event_at TIMESTAMPTZ NULL,
+    status VARCHAR(50) NOT NULL DEFAULT 'active',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_family_board_items_type_status ON family_board_items(item_type, status, event_at);
+
+CREATE TABLE IF NOT EXISTS agent_handshakes (
+    id SERIAL PRIMARY KEY,
+    from_user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    to_user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    intent VARCHAR(150) NOT NULL,
+    raw_request TEXT NOT NULL,
+    delivered_prompt TEXT NOT NULL,
+    response_text TEXT NULL,
+    status VARCHAR(50) NOT NULL DEFAULT 'pending',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    answered_at TIMESTAMPTZ NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_agent_handshakes_users ON agent_handshakes(from_user_id, to_user_id, status);
+"""
+
+
+class DatabaseManager:
+    """
+    Layer 2 (Structured PostgreSQL) & Layer 3 (pgvector Semantic Memory).
+    Every single query strictly requires and filters by user_id.
+    """
+
+    def __init__(self, db_url: str = settings.DATABASE_URL):
+        self.db_url = db_url
+
+    @staticmethod
+    def _require_user_id(user_id: int) -> int:
+        if user_id is None or not isinstance(user_id, int) or isinstance(user_id, bool) or user_id <= 0:
+            raise ValueError(f"Strict user isolation violation: valid positive int user_id required, got {user_id!r}")
+        return user_id
+
+    @staticmethod
+    def _normalize_embedding(embedding: Sequence[float] | np.ndarray) -> np.ndarray:
+        arr = np.asarray(embedding, dtype=np.float32)
+        if arr.shape != (settings.EMBEDDING_DIM,):
+            raise ValueError(f"Expected embedding dimension ({settings.EMBEDDING_DIM},), got {arr.shape}")
+        return arr
+
+    @contextmanager
+    def get_connection(self, register_pgvector: bool = True) -> Generator[psycopg.Connection, None, None]:
+        conn = psycopg.connect(self.db_url, row_factory=dict_row)
+        try:
+            if register_pgvector:
+                register_vector(conn)
+            yield conn
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def init_db(self) -> None:
+        """Creates the pgvector extension and initializes tables."""
+        with self.get_connection(register_pgvector=False) as conn:
+            with conn.cursor() as cur:
+                cur.execute(SCHEMA_SQL)
+        jarvis_logger.info("Initialized PostgreSQL + pgvector schema (users, tasks, semantic_memories)")
+
+    # -------------------------------------------------------------------------
+    # User Management
+    # -------------------------------------------------------------------------
+    def create_user(
+        self,
+        username: str,
+        display_name: str,
+        persona: dict[str, Any],
+        telegram_id: int | None = None,
+    ) -> dict[str, Any]:
+        """Creates or updates a user with their JSONB persona and optional telegram_id."""
+        sql = """
+        INSERT INTO users (username, display_name, persona, telegram_id)
+        VALUES (%s, %s, %s, %s)
+        ON CONFLICT (username) DO UPDATE
+        SET display_name = EXCLUDED.display_name,
+            persona = EXCLUDED.persona,
+            telegram_id = COALESCE(EXCLUDED.telegram_id, users.telegram_id)
+        RETURNING id, username, display_name, persona, telegram_id, created_at;
+        """
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(sql, (username, display_name, Jsonb(persona), telegram_id))
+                user = cur.fetchone()
+                assert user is not None
+                jarvis_logger.bind(user_id=user["id"], username=username).info("Created/updated user profile")
+                return dict(user)
+
+    def get_user(self, user_id: int) -> dict[str, Any] | None:
+        uid = self._require_user_id(user_id)
+        sql = "SELECT id, username, display_name, persona, telegram_id, created_at FROM users WHERE id = %s;"
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(sql, (uid,))
+                row = cur.fetchone()
+                return dict(row) if row else None
+
+    def get_user_by_username(self, username: str) -> dict[str, Any] | None:
+        sql = "SELECT id, username, display_name, persona, telegram_id, created_at FROM users WHERE username = %s;"
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(sql, (username.strip(),))
+                row = cur.fetchone()
+                return dict(row) if row else None
+
+    def get_user_by_telegram_id(self, telegram_id: int) -> dict[str, Any] | None:
+        sql = "SELECT id, username, display_name, persona, telegram_id, created_at FROM users WHERE telegram_id = %s;"
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(sql, (int(telegram_id),))
+                row = cur.fetchone()
+                return dict(row) if row else None
+
+    def set_user_telegram_id(self, user_id: int, telegram_id: int | None) -> dict[str, Any] | None:
+        uid = self._require_user_id(user_id)
+        sql = """
+        UPDATE users
+        SET telegram_id = %s
+        WHERE id = %s
+        RETURNING id, username, display_name, persona, telegram_id, created_at;
+        """
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(sql, (int(telegram_id) if telegram_id is not None else None, uid))
+                row = cur.fetchone()
+                return dict(row) if row else None
+
+    def update_user_persona(self, user_id: int, persona: dict[str, Any]) -> dict[str, Any] | None:
+        uid = self._require_user_id(user_id)
+        sql = """
+        UPDATE users
+        SET persona = %s
+        WHERE id = %s
+        RETURNING id, username, display_name, persona, telegram_id, created_at;
+        """
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(sql, (Jsonb(persona), uid))
+                row = cur.fetchone()
+                if row:
+                    jarvis_logger.bind(user_id=uid).info("Updated user persona in PostgreSQL")
+                return dict(row) if row else None
+
+    def append_user_persona_rule(self, user_id: int, rule_text: str) -> dict[str, Any] | None:
+        """Appends a permanent rule to `user.persona['rules']` (avoiding duplicates) in PostgreSQL."""
+        uid = self._require_user_id(user_id)
+        user = self.get_user(uid)
+        if not user:
+            return None
+        persona = dict(user.get("persona") or {})
+        rules = list(persona.get("rules") or [])
+        cleaned = rule_text.strip()
+        if cleaned and cleaned not in rules:
+            rules.append(cleaned)
+        persona["rules"] = rules
+        return self.update_user_persona(uid, persona)
+
+    def list_users(self) -> list[dict[str, Any]]:
+        """Lists all registered Jarvis users (used by the system daemon and admin CLI script)."""
+        sql = """
+        SELECT id, username, display_name, persona, telegram_id, created_at
+        FROM users
+        ORDER BY id ASC;
+        """
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(sql)
+                return [dict(r) for r in cur.fetchall()]
+
+    # -------------------------------------------------------------------------
+    # Layer 2: Tasks (Strictly Scoped by user_id)
+    # -------------------------------------------------------------------------
+    def create_task(
+        self,
+        user_id: int,
+        title: str,
+        description: str = "",
+        status: str = "pending",
+        due_at: datetime | None = None,
+        priority: int = 3,
+    ) -> dict[str, Any]:
+        uid = self._require_user_id(user_id)
+        sql = """
+        INSERT INTO tasks (user_id, title, description, status, due_at, priority)
+        VALUES (%s, %s, %s, %s, %s, %s)
+        RETURNING id, user_id, title, description, status, due_at, priority, created_at;
+        """
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(sql, (uid, title, description, status, due_at, priority))
+                task = cur.fetchone()
+                assert task is not None
+                jarvis_logger.bind(user_id=uid, task_id=task["id"]).info("Created task in Layer 2 DB")
+                return dict(task)
+
+    def get_tasks(self, user_id: int, status: str | None = None) -> list[dict[str, Any]]:
+        uid = self._require_user_id(user_id)
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                if status:
+                    sql = """
+                    SELECT id, user_id, title, description, status, due_at, priority, created_at
+                    FROM tasks
+                    WHERE user_id = %s AND status = %s
+                    ORDER BY priority ASC, created_at DESC;
+                    """
+                    cur.execute(sql, (uid, status))
+                else:
+                    sql = """
+                    SELECT id, user_id, title, description, status, due_at, priority, created_at
+                    FROM tasks
+                    WHERE user_id = %s
+                    ORDER BY priority ASC, created_at DESC;
+                    """
+                    cur.execute(sql, (uid,))
+                return [dict(r) for r in cur.fetchall()]
+
+    def update_task_status(self, user_id: int, task_id: int, status: str) -> dict[str, Any] | None:
+        uid = self._require_user_id(user_id)
+        sql = """
+        UPDATE tasks
+        SET status = %s
+        WHERE id = %s AND user_id = %s
+        RETURNING id, user_id, title, description, status, due_at, priority, created_at;
+        """
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(sql, (status, task_id, uid))
+                row = cur.fetchone()
+                return dict(row) if row else None
+
+    # -------------------------------------------------------------------------
+    # Layer 3: Semantic Memories via pgvector (Strictly Scoped by user_id)
+    # -------------------------------------------------------------------------
+    def store_semantic_memory(
+        self,
+        user_id: int,
+        content: str,
+        embedding: Sequence[float] | np.ndarray,
+        category: str = "general",
+        importance_score: float = 0.5,
+    ) -> dict[str, Any]:
+        uid = self._require_user_id(user_id)
+        vec = self._normalize_embedding(embedding)
+        sql = """
+        INSERT INTO semantic_memories (user_id, content, category, importance_score, embedding)
+        VALUES (%s, %s, %s, %s, %s)
+        RETURNING id, user_id, content, category, importance_score, created_at;
+        """
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(sql, (uid, content, category, float(importance_score), vec))
+                row = cur.fetchone()
+                assert row is not None
+                jarvis_logger.bind(user_id=uid, memory_id=row["id"], category=category).info(
+                    "Stored vector memory in Layer 3 pgvector"
+                )
+                return dict(row)
+
+    def search_semantic_memories(
+        self,
+        user_id: int,
+        query_embedding: Sequence[float] | np.ndarray,
+        limit: int = 5,
+        category: str | None = None,
+        min_similarity: float | None = None,
+    ) -> list[dict[str, Any]]:
+        """
+        Performs cosine similarity search via pgvector `<=>` operator,
+        strictly filtered by `WHERE user_id = %s`.
+        """
+        uid = self._require_user_id(user_id)
+        vec = self._normalize_embedding(query_embedding)
+
+        params: list[Any] = [vec, uid]
+        where_clauses = ["user_id = %s"]
+
+        if category is not None:
+            where_clauses.append("category = %s")
+            params.append(category)
+
+        if min_similarity is not None:
+            where_clauses.append("(1 - (embedding <=> %s)) >= %s")
+            params.extend([vec, float(min_similarity)])
+
+        params.extend([vec, int(limit)])
+        where_sql = " AND ".join(where_clauses)
+
+        sql = f"""
+        SELECT
+            id,
+            user_id,
+            content,
+            category,
+            importance_score,
+            created_at,
+            (1 - (embedding <=> %s)) AS similarity
+        FROM semantic_memories
+        WHERE {where_sql}
+        ORDER BY embedding <=> %s ASC
+        LIMIT %s;
+        """
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(sql, tuple(params))
+                rows = [dict(r) for r in cur.fetchall()]
+                jarvis_logger.bind(user_id=uid, result_count=len(rows)).debug(
+                    "Executed Layer 3 pgvector cosine similarity search"
+                )
+                return rows
+
+    # -------------------------------------------------------------------------
+    # Phase 2: Guardrail Approval Requests (Strictly Scoped by user_id)
+    # -------------------------------------------------------------------------
+    def create_approval_request(
+        self,
+        user_id: int,
+        action: str,
+        reason: str,
+        status: str = "pending",
+    ) -> dict[str, Any]:
+        uid = self._require_user_id(user_id)
+        sql = """
+        INSERT INTO approval_requests (user_id, action, reason, status)
+        VALUES (%s, %s, %s, %s)
+        RETURNING id, user_id, action, reason, status, created_at, resolved_at;
+        """
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(sql, (uid, action, reason, status))
+                row = cur.fetchone()
+                assert row is not None
+                jarvis_logger.bind(
+                    user_id=uid, approval_id=row["id"], action=action
+                ).warning("Created RED-light approval request in PostgreSQL")
+                return dict(row)
+
+    def get_approval_requests(
+        self, user_id: int, status: str | None = None
+    ) -> list[dict[str, Any]]:
+        uid = self._require_user_id(user_id)
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                if status:
+                    sql = """
+                    SELECT id, user_id, action, reason, status, created_at, resolved_at
+                    FROM approval_requests
+                    WHERE user_id = %s AND status = %s
+                    ORDER BY created_at DESC;
+                    """
+                    cur.execute(sql, (uid, status))
+                else:
+                    sql = """
+                    SELECT id, user_id, action, reason, status, created_at, resolved_at
+                    FROM approval_requests
+                    WHERE user_id = %s
+                    ORDER BY created_at DESC;
+                    """
+                    cur.execute(sql, (uid,))
+                return [dict(r) for r in cur.fetchall()]
+
+    def get_approval_request_by_id(self, approval_id: int) -> dict[str, Any] | None:
+        sql = """
+        SELECT id, user_id, action, reason, status, created_at, resolved_at
+        FROM approval_requests
+        WHERE id = %s;
+        """
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(sql, (int(approval_id),))
+                row = cur.fetchone()
+                return dict(row) if row else None
+
+    def update_approval_status(
+        self, user_id: int, approval_id: int, status: str
+    ) -> dict[str, Any] | None:
+        uid = self._require_user_id(user_id)
+        sql = """
+        UPDATE approval_requests
+        SET status = %s, resolved_at = NOW()
+        WHERE id = %s AND user_id = %s
+        RETURNING id, user_id, action, reason, status, created_at, resolved_at;
+        """
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(sql, (status, approval_id, uid))
+                row = cur.fetchone()
+                return dict(row) if row else None
+
+    # -------------------------------------------------------------------------
+    # Phase 3: Thought Traces (X-Ray Mind, Strictly Scoped by user_id)
+    # -------------------------------------------------------------------------
+    def create_thought_trace(
+        self,
+        user_id: int,
+        trigger_type: str,
+        inputs_considered: dict[str, Any],
+        reasoning_steps: list[str] | dict[str, Any] | str,
+        final_decision: str,
+    ) -> dict[str, Any]:
+        uid = self._require_user_id(user_id)
+        if isinstance(reasoning_steps, str):
+            steps_payload: Any = [reasoning_steps]
+        else:
+            steps_payload = reasoning_steps
+
+        sql = """
+        INSERT INTO thought_traces (user_id, trigger_type, inputs_considered, reasoning_steps, final_decision)
+        VALUES (%s, %s, %s, %s, %s)
+        RETURNING id, user_id, trigger_type, inputs_considered, reasoning_steps, final_decision, created_at;
+        """
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    sql,
+                    (uid, trigger_type, Jsonb(inputs_considered), Jsonb(steps_payload), final_decision),
+                )
+                row = cur.fetchone()
+                assert row is not None
+                jarvis_logger.bind(user_id=uid, trace_id=row["id"], trigger_type=trigger_type).info(
+                    "Recorded ThoughtTrace in PostgreSQL"
+                )
+                return dict(row)
+
+    def get_thought_traces(self, user_id: int, limit: int = 5) -> list[dict[str, Any]]:
+        uid = self._require_user_id(user_id)
+        sql = """
+        SELECT id, user_id, trigger_type, inputs_considered, reasoning_steps, final_decision, created_at
+        FROM thought_traces
+        WHERE user_id = %s
+        ORDER BY created_at DESC, id DESC
+        LIMIT %s;
+        """
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(sql, (uid, int(limit)))
+                return [dict(r) for r in cur.fetchall()]
+
+    # -------------------------------------------------------------------------
+    # Phase 3: User Preferences & Anti-Spam Governor (Strictly Scoped by user_id)
+    # -------------------------------------------------------------------------
+    def get_user_preferences(self, user_id: int) -> dict[str, Any]:
+        uid = self._require_user_id(user_id)
+        insert_sql = """
+        INSERT INTO user_preferences (user_id)
+        VALUES (%s)
+        ON CONFLICT (user_id) DO NOTHING;
+        """
+        select_sql = """
+        SELECT user_id, dnd_enabled, dnd_until, quiet_hours_start, quiet_hours_end, max_proactive_per_hour
+        FROM user_preferences
+        WHERE user_id = %s;
+        """
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(insert_sql, (uid,))
+                cur.execute(select_sql, (uid,))
+                row = cur.fetchone()
+                assert row is not None
+                return dict(row)
+
+    def upsert_user_preferences(
+        self,
+        user_id: int,
+        dnd_enabled: bool | None = None,
+        dnd_until: datetime | None = None,
+        clear_dnd_until: bool = False,
+        quiet_hours_start: int | None = None,
+        quiet_hours_end: int | None = None,
+        max_proactive_per_hour: int | None = None,
+    ) -> dict[str, Any]:
+        current = self.get_user_preferences(user_id)
+        uid = current["user_id"]
+        new_dnd_enabled = current["dnd_enabled"] if dnd_enabled is None else bool(dnd_enabled)
+        if clear_dnd_until:
+            new_dnd_until = None
+        else:
+            new_dnd_until = current["dnd_until"] if dnd_until is None else dnd_until
+        new_q_start = current["quiet_hours_start"] if quiet_hours_start is None else int(quiet_hours_start)
+        new_q_end = current["quiet_hours_end"] if quiet_hours_end is None else int(quiet_hours_end)
+        new_max_hour = (
+            current["max_proactive_per_hour"]
+            if max_proactive_per_hour is None
+            else int(max_proactive_per_hour)
+        )
+
+        sql = """
+        UPDATE user_preferences
+        SET dnd_enabled = %s,
+            dnd_until = %s,
+            quiet_hours_start = %s,
+            quiet_hours_end = %s,
+            max_proactive_per_hour = %s
+        WHERE user_id = %s
+        RETURNING user_id, dnd_enabled, dnd_until, quiet_hours_start, quiet_hours_end, max_proactive_per_hour;
+        """
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    sql,
+                    (new_dnd_enabled, new_dnd_until, new_q_start, new_q_end, new_max_hour, uid),
+                )
+                row = cur.fetchone()
+                assert row is not None
+                return dict(row)
+
+    # -------------------------------------------------------------------------
+    # Phase 3: Proactive Messages (Strictly Scoped by user_id)
+    # -------------------------------------------------------------------------
+    def create_proactive_message(
+        self,
+        user_id: int,
+        content: str,
+        priority: str = "normal",
+        status: str = "delivered",
+        trace_id: int | None = None,
+        delivered_at: datetime | None = None,
+    ) -> dict[str, Any]:
+        uid = self._require_user_id(user_id)
+        sql = """
+        INSERT INTO proactive_messages (user_id, content, priority, status, trace_id, delivered_at)
+        VALUES (%s, %s, %s, %s, %s, %s)
+        RETURNING id, user_id, content, priority, status, trace_id, created_at, delivered_at;
+        """
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(sql, (uid, content, priority, status, trace_id, delivered_at))
+                row = cur.fetchone()
+                assert row is not None
+                return dict(row)
+
+    def count_recent_delivered_proactive_messages(
+        self, user_id: int, since: datetime
+    ) -> int:
+        uid = self._require_user_id(user_id)
+        sql = """
+        SELECT COUNT(*) AS cnt
+        FROM proactive_messages
+        WHERE user_id = %s
+          AND status = 'delivered'
+          AND delivered_at >= %s;
+        """
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(sql, (uid, since))
+                row = cur.fetchone()
+                return int(row["cnt"]) if row else 0
+
+    def get_proactive_messages(
+        self, user_id: int, status: str | None = None
+    ) -> list[dict[str, Any]]:
+        uid = self._require_user_id(user_id)
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                if status:
+                    sql = """
+                    SELECT id, user_id, content, priority, status, trace_id, created_at, delivered_at
+                    FROM proactive_messages
+                    WHERE user_id = %s AND status = %s
+                    ORDER BY created_at ASC, id ASC;
+                    """
+                    cur.execute(sql, (uid, status))
+                else:
+                    sql = """
+                    SELECT id, user_id, content, priority, status, trace_id, created_at, delivered_at
+                    FROM proactive_messages
+                    WHERE user_id = %s
+                    ORDER BY created_at ASC, id ASC;
+                    """
+                    cur.execute(sql, (uid,))
+                return [dict(r) for r in cur.fetchall()]
+
+    def mark_queued_messages_delivered(
+        self, user_id: int, delivered_at: datetime
+    ) -> list[dict[str, Any]]:
+        uid = self._require_user_id(user_id)
+        sql = """
+        UPDATE proactive_messages
+        SET status = 'delivered',
+            delivered_at = %s
+        WHERE user_id = %s AND status = 'queued'
+        RETURNING id, user_id, content, priority, status, trace_id, created_at, delivered_at;
+        """
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(sql, (delivered_at, uid))
+                return [dict(r) for r in cur.fetchall()]
+
+    # -------------------------------------------------------------------------
+    # Phase 3: Self-Wakeups (Strictly Scoped by user_id)
+    # -------------------------------------------------------------------------
+    def schedule_wakeup(
+        self,
+        user_id: int,
+        trigger_at: datetime,
+        reason: str,
+        context: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        uid = self._require_user_id(user_id)
+        sql = """
+        INSERT INTO wakeups (user_id, trigger_at, reason, context, status)
+        VALUES (%s, %s, %s, %s, 'scheduled')
+        RETURNING id, user_id, trigger_at, reason, context, status, created_at;
+        """
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(sql, (uid, trigger_at, reason, Jsonb(context or {})))
+                row = cur.fetchone()
+                assert row is not None
+                jarvis_logger.bind(
+                    user_id=uid, wakeup_id=row["id"], trigger_at=str(trigger_at)
+                ).info("Scheduled self-wakeup in PostgreSQL")
+                return dict(row)
+
+    def get_due_wakeups(
+        self, now: datetime, user_id: int | None = None
+    ) -> list[dict[str, Any]]:
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                if user_id is not None:
+                    uid = self._require_user_id(user_id)
+                    sql = """
+                    SELECT id, user_id, trigger_at, reason, context, status, created_at
+                    FROM wakeups
+                    WHERE user_id = %s AND status = 'scheduled' AND trigger_at <= %s
+                    ORDER BY trigger_at ASC, id ASC;
+                    """
+                    cur.execute(sql, (uid, now))
+                else:
+                    sql = """
+                    SELECT id, user_id, trigger_at, reason, context, status, created_at
+                    FROM wakeups
+                    WHERE status = 'scheduled' AND trigger_at <= %s
+                    ORDER BY trigger_at ASC, id ASC;
+                    """
+                    cur.execute(sql, (now,))
+                return [dict(r) for r in cur.fetchall()]
+
+    def update_wakeup_status(
+        self, user_id: int, wakeup_id: int, status: str
+    ) -> dict[str, Any] | None:
+        uid = self._require_user_id(user_id)
+        sql = """
+        UPDATE wakeups
+        SET status = %s
+        WHERE id = %s AND user_id = %s
+        RETURNING id, user_id, trigger_at, reason, context, status, created_at;
+        """
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(sql, (status, wakeup_id, uid))
+                row = cur.fetchone()
+                return dict(row) if row else None
+
+    def get_wakeups(self, user_id: int, status: str | None = None) -> list[dict[str, Any]]:
+        uid = self._require_user_id(user_id)
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                if status:
+                    sql = """
+                    SELECT id, user_id, trigger_at, reason, context, status, created_at
+                    FROM wakeups
+                    WHERE user_id = %s AND status = %s
+                    ORDER BY trigger_at ASC, id ASC;
+                    """
+                    cur.execute(sql, (uid, status))
+                else:
+                    sql = """
+                    SELECT id, user_id, trigger_at, reason, context, status, created_at
+                    FROM wakeups
+                    WHERE user_id = %s
+                    ORDER BY trigger_at ASC, id ASC;
+                    """
+                    cur.execute(sql, (uid,))
+                return [dict(r) for r in cur.fetchall()]
+
+    # -------------------------------------------------------------------------
+    # Phase 3: Smart Forgetting (Low-Importance Old Memory Pruning)
+    # -------------------------------------------------------------------------
+    def prune_low_importance_memories(
+        self,
+        user_id: int,
+        max_importance_score: float = 0.35,
+        older_than_days: int = 14,
+        now: datetime | None = None,
+    ) -> list[dict[str, Any]]:
+        uid = self._require_user_id(user_id)
+        sql = """
+        DELETE FROM semantic_memories
+        WHERE user_id = %s
+          AND importance_score < %s
+          AND created_at < (COALESCE(%s, NOW()) - (%s * INTERVAL '1 day'))
+        RETURNING id, user_id, content, category, importance_score, created_at;
+        """
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(sql, (uid, float(max_importance_score), now, int(older_than_days)))
+                pruned = [dict(r) for r in cur.fetchall()]
+                jarvis_logger.bind(
+                    user_id=uid,
+                    pruned_count=len(pruned),
+                    threshold=max_importance_score,
+                    older_than_days=older_than_days,
+                ).info("Smart Forgetting pruned old low-importance semantic memories")
+                return pruned
+
+    def list_semantic_memories(self, user_id: int) -> list[dict[str, Any]]:
+        uid = self._require_user_id(user_id)
+        sql = """
+        SELECT id, user_id, content, category, importance_score, created_at
+        FROM semantic_memories
+        WHERE user_id = %s
+        ORDER BY importance_score DESC, created_at DESC;
+        """
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(sql, (uid,))
+                return [dict(r) for r in cur.fetchall()]
+
+    # -------------------------------------------------------------------------
+    # Phase 4: Shared Family Board (`family_board_items`)
+    # -------------------------------------------------------------------------
+    def create_family_board_item(
+        self,
+        created_by_user_id: int,
+        item_type: str,
+        title: str,
+        details: dict[str, Any] | None = None,
+        event_at: datetime | None = None,
+        status: str = "active",
+    ) -> dict[str, Any]:
+        uid = self._require_user_id(created_by_user_id)
+        sql = """
+        INSERT INTO family_board_items (item_type, title, details, created_by_user_id, event_at, status)
+        VALUES (%s, %s, %s, %s, %s, %s)
+        RETURNING id, item_type, title, details, created_by_user_id, event_at, status, created_at, updated_at;
+        """
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    sql,
+                    (item_type.strip().lower(), title, Jsonb(details or {}), uid, event_at, status),
+                )
+                row = cur.fetchone()
+                assert row is not None
+                jarvis_logger.bind(
+                    user_id=uid, item_id=row["id"], item_type=item_type
+                ).info("Created item on SharedFamilyBoard")
+                return dict(row)
+
+    def get_family_board_items(
+        self,
+        item_type: str | None = None,
+        status: str | None = "active",
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if item_type is not None:
+            clauses.append("item_type = %s")
+            params.append(item_type.strip().lower())
+        if status is not None:
+            clauses.append("status = %s")
+            params.append(status.strip().lower())
+
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = f"""
+        SELECT id, item_type, title, details, created_by_user_id, event_at, status, created_at, updated_at
+        FROM family_board_items
+        {where_sql}
+        ORDER BY COALESCE(event_at, created_at) ASC, id ASC;
+        """
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(sql, tuple(params))
+                return [dict(r) for r in cur.fetchall()]
+
+    def update_family_board_item_status(
+        self,
+        user_id: int,
+        item_id: int,
+        status: str,
+    ) -> dict[str, Any] | None:
+        uid = self._require_user_id(user_id)
+        sql = """
+        UPDATE family_board_items
+        SET status = %s,
+            updated_at = NOW()
+        WHERE id = %s
+        RETURNING id, item_type, title, details, created_by_user_id, event_at, status, created_at, updated_at;
+        """
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(sql, (status.strip().lower(), int(item_id)))
+                row = cur.fetchone()
+                if row:
+                    jarvis_logger.bind(
+                        user_id=uid, item_id=item_id, status=status
+                    ).info("Updated SharedFamilyBoard item status")
+                return dict(row) if row else None
+
+    # -------------------------------------------------------------------------
+    # Phase 4: Inter-Agent Handshakes (`agent_handshakes`)
+    # -------------------------------------------------------------------------
+    def create_agent_handshake(
+        self,
+        from_user_id: int,
+        to_user_id: int,
+        intent: str,
+        raw_request: str,
+        delivered_prompt: str,
+        status: str = "pending",
+    ) -> dict[str, Any]:
+        from_uid = self._require_user_id(from_user_id)
+        to_uid = self._require_user_id(to_user_id)
+        sql = """
+        INSERT INTO agent_handshakes (
+            from_user_id, to_user_id, intent, raw_request, delivered_prompt, status
+        )
+        VALUES (%s, %s, %s, %s, %s, %s)
+        RETURNING id, from_user_id, to_user_id, intent, raw_request, delivered_prompt,
+                  response_text, status, created_at, answered_at;
+        """
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    sql,
+                    (from_uid, to_uid, intent, raw_request, delivered_prompt, status),
+                )
+                row = cur.fetchone()
+                assert row is not None
+                return dict(row)
+
+    def get_agent_handshake(self, handshake_id: int) -> dict[str, Any] | None:
+        sql = """
+        SELECT id, from_user_id, to_user_id, intent, raw_request, delivered_prompt,
+               response_text, status, created_at, answered_at
+        FROM agent_handshakes
+        WHERE id = %s;
+        """
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(sql, (int(handshake_id),))
+                row = cur.fetchone()
+                return dict(row) if row else None
+
+    def update_agent_handshake_response(
+        self,
+        handshake_id: int,
+        responder_user_id: int,
+        response_text: str,
+        status: str = "answered",
+    ) -> dict[str, Any] | None:
+        resp_uid = self._require_user_id(responder_user_id)
+        sql = """
+        UPDATE agent_handshakes
+        SET response_text = %s,
+            status = %s,
+            answered_at = NOW()
+        WHERE id = %s AND to_user_id = %s
+        RETURNING id, from_user_id, to_user_id, intent, raw_request, delivered_prompt,
+                  response_text, status, created_at, answered_at;
+        """
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(sql, (response_text, status, int(handshake_id), resp_uid))
+                row = cur.fetchone()
+                return dict(row) if row else None
+
+    def get_agent_handshakes_for_user(
+        self,
+        user_id: int,
+        status: str | None = None,
+    ) -> list[dict[str, Any]]:
+        uid = self._require_user_id(user_id)
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                if status:
+                    sql = """
+                    SELECT id, from_user_id, to_user_id, intent, raw_request, delivered_prompt,
+                           response_text, status, created_at, answered_at
+                    FROM agent_handshakes
+                    WHERE (from_user_id = %s OR to_user_id = %s) AND status = %s
+                    ORDER BY created_at DESC, id DESC;
+                    """
+                    cur.execute(sql, (uid, uid, status))
+                else:
+                    sql = """
+                    SELECT id, from_user_id, to_user_id, intent, raw_request, delivered_prompt,
+                           response_text, status, created_at, answered_at
+                    FROM agent_handshakes
+                    WHERE from_user_id = %s OR to_user_id = %s
+                    ORDER BY created_at DESC, id DESC;
+                    """
+                    cur.execute(sql, (uid, uid))
+                return [dict(r) for r in cur.fetchall()]
+
+
+

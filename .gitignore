@@ -1,0 +1,49 @@
+# =============================================================================
+# Jarvis Autonomous AI Agent OS — Strict .gitignore (Security Hygiene Gate)
+# =============================================================================
+
+# Environment & Secrets (NEVER commit real credentials)
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*.crt
+*.p12
+
+# Local Databases & Runtime State
+*.db
+*.sqlite
+*.sqlite*
+data/
+logs/
+uploads/
+workspaces/
+
+# Python Virtual Environments & Caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+build/
+
+# Frontend / PWA Build Artifacts
+node_modules/
+dist/
+web/node_modules/
+web/dist/
+tablet-bridge/build/
+tablet-bridge/.gradle/
+
+# OS & Editor Artifacts
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo
