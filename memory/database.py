@@ -172,6 +172,52 @@ CREATE TABLE IF NOT EXISTS household_events (
 
 CREATE INDEX IF NOT EXISTS idx_household_events_created_at ON household_events(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_household_events_event_type ON household_events(event_type, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS iot_devices (
+    id SERIAL PRIMARY KEY,
+    device_key VARCHAR(120) UNIQUE NOT NULL,
+    name VARCHAR(150) NOT NULL,
+    room VARCHAR(100) NULL,
+    category VARCHAR(50) NOT NULL,
+    driver_type VARCHAR(60) NOT NULL,
+    autonomy_mode VARCHAR(30) NOT NULL DEFAULT 'autonomous',
+    connection_config_json JSONB NOT NULL DEFAULT '{{}}'::jsonb,
+    state_json JSONB NOT NULL DEFAULT '{{}}'::jsonb,
+    is_online BOOLEAN NOT NULL DEFAULT FALSE,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_iot_devices_room_category ON iot_devices(room, category);
+
+CREATE TABLE IF NOT EXISTS device_state_logs (
+    id SERIAL PRIMARY KEY,
+    device_key VARCHAR(120) NOT NULL,
+    room VARCHAR(100) NULL,
+    category VARCHAR(50) NOT NULL,
+    previous_state_json JSONB NOT NULL DEFAULT '{{}}'::jsonb,
+    new_state_json JSONB NOT NULL DEFAULT '{{}}'::jsonb,
+    trigger_source VARCHAR(50) NOT NULL DEFAULT 'user',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_device_state_logs_created_at ON device_state_logs(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_device_state_logs_device_key ON device_state_logs(device_key, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS learned_routines (
+    id SERIAL PRIMARY KEY,
+    pattern_key VARCHAR(200) UNIQUE NOT NULL,
+    title VARCHAR(255) NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    trigger_condition_json JSONB NOT NULL DEFAULT '{{}}'::jsonb,
+    suggested_action_json JSONB NOT NULL DEFAULT '{{}}'::jsonb,
+    confidence DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+    evidence_count INTEGER NOT NULL DEFAULT 1,
+    status VARCHAR(30) NOT NULL DEFAULT 'proposed',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_learned_routines_status ON learned_routines(status, confidence DESC);
 """
 
 
@@ -1174,12 +1220,13 @@ class DatabaseManager:
         body: str,
         event_type: str = "notification",
         metadata_json: dict[str, Any] | None = None,
+        created_at: datetime | None = None,
     ) -> dict[str, Any]:
         sql = """
         INSERT INTO household_events (
-            source_app, package_name, title, body, event_type, metadata_json
+            source_app, package_name, title, body, event_type, metadata_json, created_at
         )
-        VALUES (%s, %s, %s, %s, %s, %s)
+        VALUES (%s, %s, %s, %s, %s, %s, COALESCE(%s, NOW()))
         RETURNING id, source_app, package_name, title, body, event_type, metadata_json, created_at;
         """
         with self.get_connection() as conn:
@@ -1193,6 +1240,7 @@ class DatabaseManager:
                         body.strip(),
                         event_type.strip().lower(),
                         Jsonb(metadata_json or {}),
+                        created_at,
                     ),
                 )
                 row = cur.fetchone()
@@ -1208,28 +1256,410 @@ class DatabaseManager:
         self,
         limit: int = 25,
         event_type: str | None = None,
+        since: datetime | None = None,
     ) -> list[dict[str, Any]]:
-        safe_limit = max(1, min(int(limit), 200))
+        safe_limit = max(1, min(int(limit), 1000))
+        clauses: list[str] = []
+        params: list[Any] = []
+        if event_type is not None:
+            clauses.append("event_type = %s")
+            params.append(event_type.strip().lower())
+        if since is not None:
+            clauses.append("created_at >= %s")
+            params.append(since)
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(safe_limit)
+        sql = f"""
+        SELECT id, source_app, package_name, title, body, event_type, metadata_json, created_at
+        FROM household_events
+        {where_sql}
+        ORDER BY created_at DESC, id DESC
+        LIMIT %s;
+        """
         with self.get_connection() as conn:
             with conn.cursor() as cur:
-                if event_type is not None:
+                cur.execute(sql, tuple(params))
+                return [dict(r) for r in cur.fetchall()]
+
+    # -------------------------------------------------------------------------
+    # Phase 2 IoT: Devices, State Logs, and Learned Routines
+    # -------------------------------------------------------------------------
+    IOT_VALID_CATEGORIES = {"light", "switch", "tv", "lock", "climate", "presence_sensor"}
+    IOT_VALID_DRIVERS = {"tuya_lan", "wifi_tv", "tablet_lock_bridge", "presence_hook"}
+    IOT_VALID_AUTONOMY_MODES = {"autonomous", "observe_only"}
+    IOT_VALID_TRIGGER_SOURCES = {"user", "jarvis_auto", "physical_or_external", "sensor"}
+    IOT_VALID_ROUTINE_STATUSES = {"proposed", "approved", "rejected"}
+    IOT_PUBLIC_COLUMNS = (
+        "id, device_key, name, room, category, driver_type, "
+        "autonomy_mode, state_json, is_online, updated_at"
+    )
+
+    def upsert_iot_device(
+        self,
+        device_key: str,
+        name: str,
+        category: str,
+        driver_type: str,
+        room: str | None = None,
+        autonomy_mode: str = "autonomous",
+        connection_config_json: dict[str, Any] | None = None,
+        state_json: dict[str, Any] | None = None,
+        is_online: bool = False,
+    ) -> dict[str, Any]:
+        cat = category.strip().lower()
+        drv = driver_type.strip().lower()
+        mode = autonomy_mode.strip().lower()
+        if cat not in self.IOT_VALID_CATEGORIES:
+            raise ValueError(f"Invalid category '{category}'. Expected one of {sorted(self.IOT_VALID_CATEGORIES)}")
+        if drv not in self.IOT_VALID_DRIVERS:
+            raise ValueError(f"Invalid driver_type '{driver_type}'. Expected one of {sorted(self.IOT_VALID_DRIVERS)}")
+        if mode not in self.IOT_VALID_AUTONOMY_MODES:
+            raise ValueError(
+                f"Invalid autonomy_mode '{autonomy_mode}'. Expected one of {sorted(self.IOT_VALID_AUTONOMY_MODES)}"
+            )
+
+        clean_key = device_key.strip()
+        clean_room = room.strip() if room and room.strip() else None
+        sql = f"""
+        INSERT INTO iot_devices (
+            device_key, name, room, category, driver_type, autonomy_mode,
+            connection_config_json, state_json, is_online, updated_at
+        )
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, NOW())
+        ON CONFLICT (device_key) DO UPDATE
+        SET name = EXCLUDED.name,
+            room = EXCLUDED.room,
+            category = EXCLUDED.category,
+            driver_type = EXCLUDED.driver_type,
+            autonomy_mode = EXCLUDED.autonomy_mode,
+            connection_config_json = CASE
+                WHEN EXCLUDED.connection_config_json = '{{}}'::jsonb
+                THEN iot_devices.connection_config_json
+                ELSE EXCLUDED.connection_config_json
+            END,
+            state_json = CASE
+                WHEN EXCLUDED.state_json = '{{}}'::jsonb
+                THEN iot_devices.state_json
+                ELSE EXCLUDED.state_json
+            END,
+            is_online = EXCLUDED.is_online,
+            updated_at = NOW()
+        RETURNING {self.IOT_PUBLIC_COLUMNS};
+        """
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    sql,
+                    (
+                        clean_key,
+                        name.strip(),
+                        clean_room,
+                        cat,
+                        drv,
+                        mode,
+                        Jsonb(connection_config_json or {}),
+                        Jsonb(state_json or {}),
+                        bool(is_online),
+                    ),
+                )
+                row = cur.fetchone()
+                assert row is not None
+                jarvis_logger.bind(
+                    device_key=clean_key,
+                    category=cat,
+                    driver_type=drv,
+                    autonomy_mode=mode,
+                ).info("Upserted IoT device in PostgreSQL")
+                return dict(row)
+
+    def get_iot_device(
+        self,
+        device_key: str,
+        include_connection_config: bool = False,
+    ) -> dict[str, Any] | None:
+        cols = (
+            f"{self.IOT_PUBLIC_COLUMNS}, connection_config_json"
+            if include_connection_config
+            else self.IOT_PUBLIC_COLUMNS
+        )
+        sql = f"SELECT {cols} FROM iot_devices WHERE device_key = %s;"
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(sql, (device_key.strip(),))
+                row = cur.fetchone()
+                return dict(row) if row else None
+
+    def list_iot_devices(
+        self,
+        room: str | None = None,
+        category: str | None = None,
+        include_connection_config: bool = False,
+    ) -> list[dict[str, Any]]:
+        cols = (
+            f"{self.IOT_PUBLIC_COLUMNS}, connection_config_json"
+            if include_connection_config
+            else self.IOT_PUBLIC_COLUMNS
+        )
+        clauses: list[str] = []
+        params: list[Any] = []
+        if room is not None:
+            clauses.append("LOWER(COALESCE(room, '')) = LOWER(%s)")
+            params.append(room.strip())
+        if category is not None:
+            clauses.append("category = %s")
+            params.append(category.strip().lower())
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = f"SELECT {cols} FROM iot_devices {where_sql} ORDER BY id ASC;"
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(sql, tuple(params))
+                return [dict(r) for r in cur.fetchall()]
+
+    def update_iot_device_metadata(
+        self,
+        device_key: str,
+        name: str | None = None,
+        room: str | None = None,
+        clear_room: bool = False,
+        autonomy_mode: str | None = None,
+    ) -> dict[str, Any] | None:
+        existing = self.get_iot_device(device_key, include_connection_config=False)
+        if not existing:
+            return None
+        new_name = name.strip() if name is not None else existing["name"]
+        if clear_room:
+            new_room = None
+        elif room is not None:
+            new_room = room.strip() or None
+        else:
+            new_room = existing["room"]
+
+        new_mode = existing["autonomy_mode"]
+        if autonomy_mode is not None:
+            mode = autonomy_mode.strip().lower()
+            if mode not in self.IOT_VALID_AUTONOMY_MODES:
+                raise ValueError(
+                    f"Invalid autonomy_mode '{autonomy_mode}'. Expected one of {sorted(self.IOT_VALID_AUTONOMY_MODES)}"
+                )
+            new_mode = mode
+
+        sql = f"""
+        UPDATE iot_devices
+        SET name = %s,
+            room = %s,
+            autonomy_mode = %s,
+            updated_at = NOW()
+        WHERE device_key = %s
+        RETURNING {self.IOT_PUBLIC_COLUMNS};
+        """
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(sql, (new_name, new_room, new_mode, device_key.strip()))
+                row = cur.fetchone()
+                return dict(row) if row else None
+
+    def update_iot_device_state(
+        self,
+        device_key: str,
+        state_json: dict[str, Any],
+        is_online: bool = True,
+    ) -> dict[str, Any] | None:
+        sql = f"""
+        UPDATE iot_devices
+        SET state_json = %s,
+            is_online = %s,
+            updated_at = NOW()
+        WHERE device_key = %s
+        RETURNING {self.IOT_PUBLIC_COLUMNS};
+        """
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(sql, (Jsonb(state_json), bool(is_online), device_key.strip()))
+                row = cur.fetchone()
+                return dict(row) if row else None
+
+    def insert_device_state_log(
+        self,
+        device_key: str,
+        category: str,
+        previous_state_json: dict[str, Any],
+        new_state_json: dict[str, Any],
+        trigger_source: str = "user",
+        room: str | None = None,
+        created_at: datetime | None = None,
+    ) -> dict[str, Any]:
+        src = trigger_source.strip().lower()
+        if src not in self.IOT_VALID_TRIGGER_SOURCES:
+            raise ValueError(
+                f"Invalid trigger_source '{trigger_source}'. Expected one of {sorted(self.IOT_VALID_TRIGGER_SOURCES)}"
+            )
+        sql = """
+        INSERT INTO device_state_logs (
+            device_key, room, category, previous_state_json, new_state_json, trigger_source, created_at
+        )
+        VALUES (%s, %s, %s, %s, %s, %s, COALESCE(%s, NOW()))
+        RETURNING id, device_key, room, category, previous_state_json, new_state_json, trigger_source, created_at;
+        """
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    sql,
+                    (
+                        device_key.strip(),
+                        room.strip() if room and room.strip() else None,
+                        category.strip().lower(),
+                        Jsonb(previous_state_json),
+                        Jsonb(new_state_json),
+                        src,
+                        created_at,
+                    ),
+                )
+                row = cur.fetchone()
+                assert row is not None
+                return dict(row)
+
+    def list_device_state_logs(
+        self,
+        limit: int = 200,
+        device_key: str | None = None,
+        since: datetime | None = None,
+    ) -> list[dict[str, Any]]:
+        safe_limit = max(1, min(int(limit), 1000))
+        clauses: list[str] = []
+        params: list[Any] = []
+        if device_key is not None:
+            clauses.append("device_key = %s")
+            params.append(device_key.strip())
+        if since is not None:
+            clauses.append("created_at >= %s")
+            params.append(since)
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(safe_limit)
+        sql = f"""
+        SELECT id, device_key, room, category, previous_state_json, new_state_json, trigger_source, created_at
+        FROM device_state_logs
+        {where_sql}
+        ORDER BY created_at DESC, id DESC
+        LIMIT %s;
+        """
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(sql, tuple(params))
+                return [dict(r) for r in cur.fetchall()]
+
+    def upsert_learned_routine(
+        self,
+        pattern_key: str,
+        title: str,
+        description: str,
+        trigger_condition_json: dict[str, Any],
+        suggested_action_json: dict[str, Any],
+        confidence: float,
+        evidence_count: int,
+    ) -> dict[str, Any]:
+        """
+        Upserts a learned routine as 'proposed', preserving existing 'approved' or 'rejected'
+        decisions if the same pattern_key is rediscovered.
+        """
+        sql = """
+        INSERT INTO learned_routines (
+            pattern_key, title, description, trigger_condition_json,
+            suggested_action_json, confidence, evidence_count, status, updated_at
+        )
+        VALUES (%s, %s, %s, %s, %s, %s, %s, 'proposed', NOW())
+        ON CONFLICT (pattern_key) DO UPDATE
+        SET title = EXCLUDED.title,
+            description = EXCLUDED.description,
+            trigger_condition_json = EXCLUDED.trigger_condition_json,
+            suggested_action_json = EXCLUDED.suggested_action_json,
+            confidence = EXCLUDED.confidence,
+            evidence_count = EXCLUDED.evidence_count,
+            status = CASE
+                WHEN learned_routines.status IN ('approved', 'rejected')
+                THEN learned_routines.status
+                ELSE 'proposed'
+            END,
+            updated_at = NOW()
+        RETURNING id, pattern_key, title, description, trigger_condition_json,
+                  suggested_action_json, confidence, evidence_count, status, created_at, updated_at;
+        """
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    sql,
+                    (
+                        pattern_key.strip(),
+                        title.strip(),
+                        description.strip(),
+                        Jsonb(trigger_condition_json),
+                        Jsonb(suggested_action_json),
+                        float(confidence),
+                        int(evidence_count),
+                    ),
+                )
+                row = cur.fetchone()
+                assert row is not None
+                return dict(row)
+
+    def list_learned_routines(self, status: str | None = None) -> list[dict[str, Any]]:
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                if status is not None:
+                    st = status.strip().lower()
+                    if st not in self.IOT_VALID_ROUTINE_STATUSES:
+                        raise ValueError(f"Invalid routine status '{status}'")
                     sql = """
-                    SELECT id, source_app, package_name, title, body, event_type, metadata_json, created_at
-                    FROM household_events
-                    WHERE event_type = %s
-                    ORDER BY created_at DESC, id DESC
-                    LIMIT %s;
+                    SELECT id, pattern_key, title, description, trigger_condition_json,
+                           suggested_action_json, confidence, evidence_count, status, created_at, updated_at
+                    FROM learned_routines
+                    WHERE status = %s
+                    ORDER BY confidence DESC, updated_at DESC;
                     """
-                    cur.execute(sql, (event_type.strip().lower(), safe_limit))
+                    cur.execute(sql, (st,))
                 else:
                     sql = """
-                    SELECT id, source_app, package_name, title, body, event_type, metadata_json, created_at
-                    FROM household_events
-                    ORDER BY created_at DESC, id DESC
-                    LIMIT %s;
+                    SELECT id, pattern_key, title, description, trigger_condition_json,
+                           suggested_action_json, confidence, evidence_count, status, created_at, updated_at
+                    FROM learned_routines
+                    ORDER BY confidence DESC, updated_at DESC;
                     """
-                    cur.execute(sql, (safe_limit,))
+                    cur.execute(sql)
                 return [dict(r) for r in cur.fetchall()]
+
+    def get_learned_routine(self, routine_id: int) -> dict[str, Any] | None:
+        sql = """
+        SELECT id, pattern_key, title, description, trigger_condition_json,
+               suggested_action_json, confidence, evidence_count, status, created_at, updated_at
+        FROM learned_routines
+        WHERE id = %s;
+        """
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(sql, (int(routine_id),))
+                row = cur.fetchone()
+                return dict(row) if row else None
+
+    def update_learned_routine_status(
+        self,
+        routine_id: int,
+        status: str,
+    ) -> dict[str, Any] | None:
+        st = status.strip().lower()
+        if st not in self.IOT_VALID_ROUTINE_STATUSES:
+            raise ValueError(f"Invalid routine status '{status}'. Expected one of {sorted(self.IOT_VALID_ROUTINE_STATUSES)}")
+        sql = """
+        UPDATE learned_routines
+        SET status = %s,
+            updated_at = NOW()
+        WHERE id = %s
+        RETURNING id, pattern_key, title, description, trigger_condition_json,
+                  suggested_action_json, confidence, evidence_count, status, created_at, updated_at;
+        """
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(sql, (st, int(routine_id)))
+                row = cur.fetchone()
+                return dict(row) if row else None
 
 
 

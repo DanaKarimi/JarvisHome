@@ -57,6 +57,9 @@ class Settings(BaseSettings):
     TABLET_BRIDGE_TOKEN: str = "CHANGE_ME_DEVICE_TOKEN"
     TABLET_INGEST_RATE_LIMIT_PER_MINUTE: int = 60
     TUYA_LOCAL_CONFIG_PATH: Path = BASE_PROJECT_DIR / "data" / "tuya_devices.json"
+    PATTERN_MIN_EVIDENCE: int = 3
+    PATTERN_MIN_CONFIDENCE: float = 0.7
+    PATTERN_DISCOVERY_INTERVAL_MINUTES: int = 30
 
     model_config = SettingsConfigDict(
         env_file=str(BASE_PROJECT_DIR / ".env"),

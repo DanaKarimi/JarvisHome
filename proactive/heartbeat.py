@@ -166,6 +166,7 @@ class CognitiveHeartbeat:
         brain_router: BrainRouter | None = None,
         scanner_queue_dir: Path | str | None = None,
         telegram_sender: Callable[[int, str], bool] | None = None,
+        pattern_engine: Any = None,
     ):
         self.memory = memory_manager or MemoryManager()
         self.traces = trace_manager or ThoughtTraceManager(db_manager=self.memory.db)
@@ -181,6 +182,8 @@ class CognitiveHeartbeat:
             else (settings.BASE_DIR / "data" / "scanner_queue")
         )
         self._telegram_sender = telegram_sender or _send_telegram_http11
+        self.pattern_engine = pattern_engine
+        self._last_pattern_discovery_at: datetime | None = None
 
     def _compose_persona_message(
         self,
@@ -313,6 +316,20 @@ class CognitiveHeartbeat:
             self.consume_scanner_queue(now=current_time)
         except Exception as exc:
             jarvis_logger.bind(error=str(exc)).warning("Transient error in consume_scanner_queue()")
+
+        # Periodic Autonomous Pattern Discovery (runs on Local Ollama with zero online API credits)
+        if self.pattern_engine is not None:
+            interval_secs = max(60, int(settings.PATTERN_DISCOVERY_INTERVAL_MINUTES) * 60)
+            should_run_discovery = (
+                self._last_pattern_discovery_at is None
+                or (current_time - self._last_pattern_discovery_at).total_seconds() >= interval_secs
+            )
+            if should_run_discovery:
+                try:
+                    self.pattern_engine.discover_patterns(now=current_time)
+                    self._last_pattern_discovery_at = current_time
+                except Exception as exc:
+                    jarvis_logger.bind(error=str(exc)).warning("Transient error in PatternDiscoveryEngine")
 
         return processed
 

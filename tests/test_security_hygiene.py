@@ -153,6 +153,9 @@ def test_env_example_exists_and_has_no_real_credentials():
         "JWT_SECRET_KEY",
         "JWT_EXPIRE_MINUTES",
         "TABLET_BRIDGE_TOKEN",
+        "TUYA_LOCAL_CONFIG_PATH",
+        "PATTERN_MIN_EVIDENCE",
+        "PATTERN_MIN_CONFIDENCE",
     ):
         assert expected_key in parsed, f".env.example missing documented key: {expected_key}"
 

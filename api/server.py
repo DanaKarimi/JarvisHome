@@ -1,4 +1,4 @@
-"""FastAPI + async Socket.IO ASGI entrypoint for the Jarvis Web & Tablet Bridge."""
+"""FastAPI + async Socket.IO ASGI entrypoint for the Jarvis Web, IoT, & Tablet Bridge."""
 
 from __future__ import annotations
 
@@ -10,9 +10,13 @@ from api.auth import authenticate_jwt_user
 from api.routes_auth import router as auth_router
 from api.routes_core import router as core_router
 from api.routes_ingest import SlidingWindowRateLimiter, router as ingest_router
+from api.routes_iot import router as iot_router
 from config.settings import settings
 from core.logger import jarvis_logger
 from core.orchestrator import JarvisOrchestrator
+from iot.anomaly_detector import HouseholdAnomalyDetector
+from iot.manager import SmartHomeManager
+from iot.pattern_discovery import PatternDiscoveryEngine
 
 
 def _extract_socket_token(environ: dict[str, Any], auth: dict[str, Any] | None) -> str | None:
@@ -36,13 +40,27 @@ def create_fastapi_app(
     orchestrator: JarvisOrchestrator | None = None,
     sio: socketio.AsyncServer | None = None,
     rate_limiter: SlidingWindowRateLimiter | None = None,
+    smart_home: SmartHomeManager | None = None,
+    pattern_engine: PatternDiscoveryEngine | None = None,
+    anomaly_detector: HouseholdAnomalyDetector | None = None,
 ) -> FastAPI:
-    """Create the configured FastAPI application with attached Socket.IO server and DB state."""
+    """Create the configured FastAPI application with attached Socket.IO server, IoT manager, and DB state."""
     orch = orchestrator or JarvisOrchestrator()
     sio_server = sio or socketio.AsyncServer(async_mode="asgi", cors_allowed_origins="*")
     limiter = rate_limiter or SlidingWindowRateLimiter(
         max_requests=settings.TABLET_INGEST_RATE_LIMIT_PER_MINUTE,
         window_seconds=60,
+    )
+    sh_manager = smart_home or SmartHomeManager(db_manager=orch.memory.db, sio=sio_server)
+    pat_engine = pattern_engine or PatternDiscoveryEngine(
+        db_manager=orch.memory.db,
+        brain_router=orch.brain,
+        trace_manager=orch.traces,
+    )
+    anom_detector = anomaly_detector or HouseholdAnomalyDetector(
+        db_manager=orch.memory.db,
+        sio=sio_server,
+        trace_manager=orch.traces,
     )
 
     @asynccontextmanager
@@ -53,13 +71,16 @@ def create_fastapi_app(
 
     api = FastAPI(
         title=f"{settings.PROJECT_NAME} Web & Household Core API",
-        version="1.0.0",
+        version="2.0.0",
         lifespan=lifespan,
     )
     api.state.orchestrator = orch
     api.state.db = orch.memory.db
     api.state.sio = sio_server
     api.state.ingest_rate_limiter = limiter
+    api.state.smart_home = sh_manager
+    api.state.pattern_engine = pat_engine
+    api.state.anomaly_detector = anom_detector
 
     @sio_server.event
     async def connect(sid: str, environ: dict[str, Any], auth: dict[str, Any] | None = None) -> bool:
@@ -74,10 +95,13 @@ def create_fastapi_app(
             return False
 
         uid = int(user["id"])
-        await sio_server.save_session(sid, {"user_id": uid, "role": user.get("role", "member")})
+        role = str(user.get("role") or "member").strip().lower()
+        await sio_server.save_session(sid, {"user_id": uid, "role": role})
         await sio_server.enter_room(sid, f"user:{uid}")
         await sio_server.enter_room(sid, "household")
-        jarvis_logger.bind(sid=sid, user_id=uid).info("Authenticated Socket.IO client connected")
+        if role == "admin":
+            await sio_server.enter_room(sid, "admins")
+        jarvis_logger.bind(sid=sid, user_id=uid, role=role).info("Authenticated Socket.IO client connected")
         return True
 
     @sio_server.event
@@ -91,6 +115,7 @@ def create_fastapi_app(
     api.include_router(auth_router)
     api.include_router(core_router)
     api.include_router(ingest_router)
+    api.include_router(iot_router)
     return api
 
 
@@ -98,12 +123,18 @@ def create_asgi_app(
     orchestrator: JarvisOrchestrator | None = None,
     sio: socketio.AsyncServer | None = None,
     rate_limiter: SlidingWindowRateLimiter | None = None,
+    smart_home: SmartHomeManager | None = None,
+    pattern_engine: PatternDiscoveryEngine | None = None,
+    anomaly_detector: HouseholdAnomalyDetector | None = None,
 ) -> socketio.ASGIApp:
     """Wrap FastAPI with Socket.IO ASGIApp for Uvicorn / Hypercorn."""
     api = create_fastapi_app(
         orchestrator=orchestrator,
         sio=sio,
         rate_limiter=rate_limiter,
+        smart_home=smart_home,
+        pattern_engine=pattern_engine,
+        anomaly_detector=anomaly_detector,
     )
     return socketio.ASGIApp(api.state.sio, other_asgi_app=api)
 

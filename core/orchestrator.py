@@ -1,4 +1,7 @@
+import asyncio
+import concurrent.futures
 from dataclasses import dataclass, field
+import json
 from pathlib import Path
 import re
 import shlex
@@ -263,6 +266,31 @@ class JarvisOrchestrator:
             except Exception as exc:
                 return f"Approved command execution finished with note: {exc}"
 
+        if action_str.startswith("iot_control:"):
+            parts = action_str.split(":", 2)
+            if len(parts) == 3:
+                dev_key, state_raw = parts[1].strip(), parts[2].strip()
+                desired_state = json.loads(state_raw)
+                from iot.manager import SmartHomeManager
+
+                sh = SmartHomeManager(db_manager=self.memory.db)
+
+                async def _apply() -> dict[str, Any]:
+                    return await sh.control_device(
+                        device_key=dev_key,
+                        desired_state=desired_state,
+                        trigger_source="user",
+                        allow_observe_only_override=True,
+                    )
+
+                try:
+                    asyncio.get_running_loop()
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                        res = pool.submit(asyncio.run, _apply()).result()
+                except RuntimeError:
+                    res = asyncio.run(_apply())
+                return f"Executed approved IoT control on '{dev_key}' (success={res.get('success')})."
+
         return f"Executed approved action: {action_str}"
 
     def _handle_slash_command(
@@ -393,6 +421,18 @@ class JarvisOrchestrator:
                 channel=channel,
                 text=str(res.get("summary", "")),
                 tier="crypto_scanner_tool_green",
+                data=res,
+            )
+
+        if cmd == "/home":
+            sub = parts[1].lower() if len(parts) > 1 else "status"
+            action = "routines" if sub == "routines" else "status"
+            res = self.tools.execute("smart_home_tool", user_id=user_id, action=action)
+            return OrchestratorResponse(
+                user_id=user_id,
+                channel=channel,
+                text=str(res.get("summary", "")),
+                tier="smart_home_tool_green",
                 data=res,
             )
 

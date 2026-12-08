@@ -137,4 +137,9 @@ async def ingest_tablet_notification(
     if sio is not None:
         await sio.emit("household_event", serialized)
 
-    return {"status": "ingested", "event": serialized}
+    anomaly: dict[str, Any] | None = None
+    detector = getattr(request.app.state, "anomaly_detector", None)
+    if detector is not None:
+        anomaly = await detector.evaluate_event(created)
+
+    return {"status": "ingested", "event": serialized, "anomaly": anomaly}

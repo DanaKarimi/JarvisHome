@@ -14,6 +14,7 @@ from adapters.telegram_adapter import TelegramAdapter
 from config.settings import settings
 from core.logger import jarvis_logger
 from core.orchestrator import JarvisOrchestrator
+from iot.pattern_discovery import PatternDiscoveryEngine
 from proactive.heartbeat import CognitiveHeartbeat
 from proactive.nightly_review import NightlyReviewer
 from run_telegram import build_telegram_application, safe_register_bot_commands
@@ -58,9 +59,14 @@ class JarvisDaemon:
         self.orchestrator = orchestrator or JarvisOrchestrator()
         self.memory = self.orchestrator.memory
         self.brain = self.orchestrator.brain
+        self.pattern_engine = PatternDiscoveryEngine(
+            db_manager=self.memory.db,
+            brain_router=self.brain,
+        )
         self.heartbeat = CognitiveHeartbeat(
             memory_manager=self.memory,
             brain_router=self.brain,
+            pattern_engine=self.pattern_engine,
         )
         self.nightly_reviewer = NightlyReviewer(
             memory_manager=self.memory,
