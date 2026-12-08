@@ -53,6 +53,7 @@ class JarvisDaemon:
         heartbeat_interval_seconds: int = 60,
         nightly_hour: int = 2,
         nightly_minute: int = 30,
+        enable_api: bool = False,
     ):
         self.orchestrator = orchestrator or JarvisOrchestrator()
         self.memory = self.orchestrator.memory
@@ -68,11 +69,13 @@ class JarvisDaemon:
         self.heartbeat_interval_seconds = heartbeat_interval_seconds
         self.nightly_hour = nightly_hour
         self.nightly_minute = nightly_minute
+        self.enable_api = enable_api
         self.last_nightly_run_date: date | None = None
         self.heartbeat_file: Path = settings.LOG_DIR / "daemon.heartbeat"
         self._stop_event = asyncio.Event()
         self._tg_app: Any = None
         self._commands_registered: bool = False
+        self._api_server: Any = None
 
     def initialize(self) -> None:
         settings.LOG_DIR.mkdir(parents=True, exist_ok=True)
@@ -239,6 +242,30 @@ class JarvisDaemon:
                 except asyncio.TimeoutError:
                     backoff = min(backoff * 2.0, max_backoff)
 
+    def build_daemon_asgi_app(self) -> Any:
+        """Build the FastAPI + Socket.IO ASGI app bound to this daemon's orchestrator."""
+        from api.server import create_asgi_app
+
+        return create_asgi_app(orchestrator=self.orchestrator)
+
+    async def _run_api_server(self) -> None:
+        import uvicorn
+
+        asgi_app = self.build_daemon_asgi_app()
+        config = uvicorn.Config(
+            asgi_app,
+            host=settings.API_HOST,
+            port=settings.API_PORT,
+            log_level=settings.LOG_LEVEL.lower(),
+        )
+        server = uvicorn.Server(config)
+        server.install_signal_handlers = lambda: None  # type: ignore[method-assign]
+        self._api_server = server
+        jarvis_logger.bind(host=settings.API_HOST, port=settings.API_PORT).info(
+            "Starting FastAPI + Socket.IO server inside JarvisDaemon"
+        )
+        await server.serve()
+
     async def run_forever(self) -> None:
         self.initialize()
         loop = asyncio.get_running_loop()
@@ -250,6 +277,10 @@ class JarvisDaemon:
 
         sd_notify("READY=1")
         tg_task: asyncio.Task[None] | None = None
+        api_task: asyncio.Task[None] | None = None
+
+        if self.enable_api:
+            api_task = asyncio.create_task(self._run_api_server())
 
         if settings.TELEGRAM_BOT_TOKEN and settings.TELEGRAM_BOT_TOKEN.strip():
             tg_task = asyncio.create_task(self._telegram_supervisor_loop())
@@ -261,6 +292,17 @@ class JarvisDaemon:
         try:
             await self._cognitive_loop()
         finally:
+            if self._api_server is not None:
+                self._api_server.should_exit = True
+            if api_task is not None and not api_task.done():
+                try:
+                    await asyncio.wait_for(api_task, timeout=5.0)
+                except asyncio.TimeoutError:
+                    api_task.cancel()
+                    try:
+                        await api_task
+                    except asyncio.CancelledError:
+                        pass
             if tg_task is not None and not tg_task.done():
                 tg_task.cancel()
                 try:
@@ -293,9 +335,17 @@ def main(argv: list[str] | None = None) -> int:
         default=60,
         help="Heartbeat tick interval in seconds (default: 60).",
     )
+    parser.add_argument(
+        "--with-api",
+        action="store_true",
+        help="Also run the FastAPI + Socket.IO server alongside the daemon loops.",
+    )
     args = parser.parse_args(argv)
 
-    daemon = JarvisDaemon(heartbeat_interval_seconds=args.interval)
+    daemon = JarvisDaemon(
+        heartbeat_interval_seconds=args.interval,
+        enable_api=args.with_api,
+    )
     daemon.initialize()
 
     if args.once:

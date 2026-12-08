@@ -51,7 +51,11 @@ class Settings(BaseSettings):
     CRYPTO_SCANNER_DIR: Path = BASE_PROJECT_DIR.parent / "crypto-scanner"
     API_HOST: str = "127.0.0.1"
     API_PORT: int = 8000
-    JWT_SECRET_KEY: str = ""
+    JWT_SECRET_KEY: str = "CHANGE_ME_STRONG_RANDOM_SECRET"
+    JWT_ALGORITHM: str = "HS256"
+    JWT_EXPIRE_MINUTES: int = 10080
+    TABLET_BRIDGE_TOKEN: str = "CHANGE_ME_DEVICE_TOKEN"
+    TABLET_INGEST_RATE_LIMIT_PER_MINUTE: int = 60
     TUYA_LOCAL_CONFIG_PATH: Path = BASE_PROJECT_DIR / "data" / "tuya_devices.json"
 
     model_config = SettingsConfigDict(

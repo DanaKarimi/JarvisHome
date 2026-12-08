@@ -15,14 +15,21 @@ CREATE EXTENSION IF NOT EXISTS vector;
 
 CREATE TABLE IF NOT EXISTS users (
     id SERIAL PRIMARY KEY,
-    username VARCHAR(100) UNIQUE NOT NULL,
+    username VARCHAR(100) UNIQUE NULL,
     display_name VARCHAR(150) NOT NULL,
     persona JSONB NOT NULL DEFAULT '{{}}'::jsonb,
     telegram_id BIGINT UNIQUE NULL,
+    password_hash TEXT NULL,
+    role VARCHAR(30) NOT NULL DEFAULT 'member',
+    is_approved BOOLEAN NOT NULL DEFAULT TRUE,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+ALTER TABLE users ALTER COLUMN username DROP NOT NULL;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS telegram_id BIGINT UNIQUE NULL;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS password_hash TEXT NULL;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS role VARCHAR(30) NOT NULL DEFAULT 'member';
+ALTER TABLE users ADD COLUMN IF NOT EXISTS is_approved BOOLEAN NOT NULL DEFAULT TRUE;
 
 CREATE TABLE IF NOT EXISTS tasks (
     id SERIAL PRIMARY KEY,
@@ -151,6 +158,20 @@ CREATE TABLE IF NOT EXISTS agent_handshakes (
 );
 
 CREATE INDEX IF NOT EXISTS idx_agent_handshakes_users ON agent_handshakes(from_user_id, to_user_id, status);
+
+CREATE TABLE IF NOT EXISTS household_events (
+    id SERIAL PRIMARY KEY,
+    source_app VARCHAR(120) NOT NULL,
+    package_name VARCHAR(200) NOT NULL DEFAULT '',
+    title VARCHAR(300) NOT NULL DEFAULT '',
+    body TEXT NOT NULL DEFAULT '',
+    event_type VARCHAR(100) NOT NULL DEFAULT 'notification',
+    metadata_json JSONB NOT NULL DEFAULT '{{}}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_household_events_created_at ON household_events(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_household_events_event_type ON household_events(event_type, created_at DESC);
 """
 
 
@@ -200,6 +221,8 @@ class DatabaseManager:
     # -------------------------------------------------------------------------
     # User Management
     # -------------------------------------------------------------------------
+    USER_PUBLIC_COLUMNS = "id, username, display_name, persona, telegram_id, role, is_approved, created_at"
+
     def create_user(
         self,
         username: str,
@@ -208,14 +231,14 @@ class DatabaseManager:
         telegram_id: int | None = None,
     ) -> dict[str, Any]:
         """Creates or updates a user with their JSONB persona and optional telegram_id."""
-        sql = """
+        sql = f"""
         INSERT INTO users (username, display_name, persona, telegram_id)
         VALUES (%s, %s, %s, %s)
         ON CONFLICT (username) DO UPDATE
         SET display_name = EXCLUDED.display_name,
             persona = EXCLUDED.persona,
             telegram_id = COALESCE(EXCLUDED.telegram_id, users.telegram_id)
-        RETURNING id, username, display_name, persona, telegram_id, created_at;
+        RETURNING {self.USER_PUBLIC_COLUMNS};
         """
         with self.get_connection() as conn:
             with conn.cursor() as cur:
@@ -227,7 +250,7 @@ class DatabaseManager:
 
     def get_user(self, user_id: int) -> dict[str, Any] | None:
         uid = self._require_user_id(user_id)
-        sql = "SELECT id, username, display_name, persona, telegram_id, created_at FROM users WHERE id = %s;"
+        sql = f"SELECT {self.USER_PUBLIC_COLUMNS} FROM users WHERE id = %s;"
         with self.get_connection() as conn:
             with conn.cursor() as cur:
                 cur.execute(sql, (uid,))
@@ -235,7 +258,18 @@ class DatabaseManager:
                 return dict(row) if row else None
 
     def get_user_by_username(self, username: str) -> dict[str, Any] | None:
-        sql = "SELECT id, username, display_name, persona, telegram_id, created_at FROM users WHERE username = %s;"
+        sql = f"SELECT {self.USER_PUBLIC_COLUMNS} FROM users WHERE username = %s;"
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(sql, (username.strip(),))
+                row = cur.fetchone()
+                return dict(row) if row else None
+
+    def get_user_with_password_by_username(self, username: str) -> dict[str, Any] | None:
+        sql = (
+            f"SELECT {self.USER_PUBLIC_COLUMNS}, password_hash "
+            "FROM users WHERE username = %s;"
+        )
         with self.get_connection() as conn:
             with conn.cursor() as cur:
                 cur.execute(sql, (username.strip(),))
@@ -243,7 +277,7 @@ class DatabaseManager:
                 return dict(row) if row else None
 
     def get_user_by_telegram_id(self, telegram_id: int) -> dict[str, Any] | None:
-        sql = "SELECT id, username, display_name, persona, telegram_id, created_at FROM users WHERE telegram_id = %s;"
+        sql = f"SELECT {self.USER_PUBLIC_COLUMNS} FROM users WHERE telegram_id = %s;"
         with self.get_connection() as conn:
             with conn.cursor() as cur:
                 cur.execute(sql, (int(telegram_id),))
@@ -252,11 +286,11 @@ class DatabaseManager:
 
     def set_user_telegram_id(self, user_id: int, telegram_id: int | None) -> dict[str, Any] | None:
         uid = self._require_user_id(user_id)
-        sql = """
+        sql = f"""
         UPDATE users
         SET telegram_id = %s
         WHERE id = %s
-        RETURNING id, username, display_name, persona, telegram_id, created_at;
+        RETURNING {self.USER_PUBLIC_COLUMNS};
         """
         with self.get_connection() as conn:
             with conn.cursor() as cur:
@@ -266,11 +300,11 @@ class DatabaseManager:
 
     def update_user_persona(self, user_id: int, persona: dict[str, Any]) -> dict[str, Any] | None:
         uid = self._require_user_id(user_id)
-        sql = """
+        sql = f"""
         UPDATE users
         SET persona = %s
         WHERE id = %s
-        RETURNING id, username, display_name, persona, telegram_id, created_at;
+        RETURNING {self.USER_PUBLIC_COLUMNS};
         """
         with self.get_connection() as conn:
             with conn.cursor() as cur:
@@ -296,8 +330,8 @@ class DatabaseManager:
 
     def list_users(self) -> list[dict[str, Any]]:
         """Lists all registered Jarvis users (used by the system daemon and admin CLI script)."""
-        sql = """
-        SELECT id, username, display_name, persona, telegram_id, created_at
+        sql = f"""
+        SELECT {self.USER_PUBLIC_COLUMNS}
         FROM users
         ORDER BY id ASC;
         """
@@ -305,6 +339,102 @@ class DatabaseManager:
             with conn.cursor() as cur:
                 cur.execute(sql)
                 return [dict(r) for r in cur.fetchall()]
+
+    def count_approved_admins(self) -> int:
+        sql = "SELECT COUNT(*) AS cnt FROM users WHERE role = 'admin' AND is_approved = TRUE;"
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(sql)
+                row = cur.fetchone()
+                return int(row["cnt"]) if row else 0
+
+    def register_web_user(
+        self,
+        username: str,
+        password_hash: str,
+        display_name: str,
+        persona: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """
+        Registers a web user without any fixed user limit.
+        If zero approved admins exist yet, bootstraps this user as role='admin', is_approved=True;
+        otherwise assigns role='member', is_approved=False until approved by an admin.
+        """
+        clean_username = username.strip()
+        clean_display = display_name.strip() or clean_username
+        insert_sql = f"""
+        INSERT INTO users (username, display_name, persona, password_hash, role, is_approved)
+        VALUES (%s, %s, %s, %s, %s, %s)
+        RETURNING {self.USER_PUBLIC_COLUMNS};
+        """
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("LOCK TABLE users IN EXCLUSIVE MODE;")
+                cur.execute("SELECT COUNT(*) AS cnt FROM users WHERE role = 'admin' AND is_approved = TRUE;")
+                row_cnt = cur.fetchone()
+                is_first_admin = (int(row_cnt["cnt"]) if row_cnt else 0) == 0
+                assigned_role = "admin" if is_first_admin else "member"
+                assigned_approved = True if is_first_admin else False
+                try:
+                    cur.execute(
+                        insert_sql,
+                        (
+                            clean_username,
+                            clean_display,
+                            Jsonb(persona or {}),
+                            password_hash,
+                            assigned_role,
+                            assigned_approved,
+                        ),
+                    )
+                except psycopg.errors.UniqueViolation as exc:
+                    raise ValueError(f"Username '{clean_username}' is already taken.") from exc
+                created = cur.fetchone()
+                assert created is not None
+                jarvis_logger.bind(
+                    user_id=created["id"],
+                    username=clean_username,
+                    role=assigned_role,
+                    is_approved=assigned_approved,
+                ).info("Registered web user")
+                return dict(created)
+
+    def set_user_approval(self, target_user_id: int, is_approved: bool = True) -> dict[str, Any] | None:
+        uid = self._require_user_id(target_user_id)
+        sql = f"""
+        UPDATE users
+        SET is_approved = %s
+        WHERE id = %s
+        RETURNING {self.USER_PUBLIC_COLUMNS};
+        """
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(sql, (bool(is_approved), uid))
+                row = cur.fetchone()
+                if row:
+                    jarvis_logger.bind(target_user_id=uid, is_approved=bool(is_approved)).info(
+                        "Updated user approval status"
+                    )
+                return dict(row) if row else None
+
+    def set_user_role(self, target_user_id: int, role: str) -> dict[str, Any] | None:
+        uid = self._require_user_id(target_user_id)
+        normalized_role = role.strip().lower()
+        if normalized_role not in {"admin", "member", "kiosk"}:
+            raise ValueError(f"Invalid role '{role}'. Must be one of: admin, member, kiosk.")
+        sql = f"""
+        UPDATE users
+        SET role = %s
+        WHERE id = %s
+        RETURNING {self.USER_PUBLIC_COLUMNS};
+        """
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(sql, (normalized_role, uid))
+                row = cur.fetchone()
+                if row:
+                    jarvis_logger.bind(target_user_id=uid, role=normalized_role).info("Updated user role")
+                return dict(row) if row else None
 
     # -------------------------------------------------------------------------
     # Layer 2: Tasks (Strictly Scoped by user_id)
@@ -1031,6 +1161,74 @@ class DatabaseManager:
                     ORDER BY created_at DESC, id DESC;
                     """
                     cur.execute(sql, (uid, uid))
+                return [dict(r) for r in cur.fetchall()]
+
+    # -------------------------------------------------------------------------
+    # Phase 1 Web Core: Household Events (`household_events`)
+    # -------------------------------------------------------------------------
+    def create_household_event(
+        self,
+        source_app: str,
+        package_name: str,
+        title: str,
+        body: str,
+        event_type: str = "notification",
+        metadata_json: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        sql = """
+        INSERT INTO household_events (
+            source_app, package_name, title, body, event_type, metadata_json
+        )
+        VALUES (%s, %s, %s, %s, %s, %s)
+        RETURNING id, source_app, package_name, title, body, event_type, metadata_json, created_at;
+        """
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    sql,
+                    (
+                        source_app.strip(),
+                        package_name.strip(),
+                        title.strip(),
+                        body.strip(),
+                        event_type.strip().lower(),
+                        Jsonb(metadata_json or {}),
+                    ),
+                )
+                row = cur.fetchone()
+                assert row is not None
+                jarvis_logger.bind(
+                    event_id=row["id"],
+                    source_app=row["source_app"],
+                    event_type=row["event_type"],
+                ).info("Stored household event in PostgreSQL")
+                return dict(row)
+
+    def list_household_events(
+        self,
+        limit: int = 25,
+        event_type: str | None = None,
+    ) -> list[dict[str, Any]]:
+        safe_limit = max(1, min(int(limit), 200))
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                if event_type is not None:
+                    sql = """
+                    SELECT id, source_app, package_name, title, body, event_type, metadata_json, created_at
+                    FROM household_events
+                    WHERE event_type = %s
+                    ORDER BY created_at DESC, id DESC
+                    LIMIT %s;
+                    """
+                    cur.execute(sql, (event_type.strip().lower(), safe_limit))
+                else:
+                    sql = """
+                    SELECT id, source_app, package_name, title, body, event_type, metadata_json, created_at
+                    FROM household_events
+                    ORDER BY created_at DESC, id DESC
+                    LIMIT %s;
+                    """
+                    cur.execute(sql, (safe_limit,))
                 return [dict(r) for r in cur.fetchall()]
 
 

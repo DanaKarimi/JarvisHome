@@ -1,0 +1,112 @@
+"""FastAPI + async Socket.IO ASGI entrypoint for the Jarvis Web & Tablet Bridge."""
+
+from __future__ import annotations
+
+from contextlib import asynccontextmanager
+from typing import Any
+from fastapi import FastAPI, HTTPException
+import socketio
+from api.auth import authenticate_jwt_user
+from api.routes_auth import router as auth_router
+from api.routes_core import router as core_router
+from api.routes_ingest import SlidingWindowRateLimiter, router as ingest_router
+from config.settings import settings
+from core.logger import jarvis_logger
+from core.orchestrator import JarvisOrchestrator
+
+
+def _extract_socket_token(environ: dict[str, Any], auth: dict[str, Any] | None) -> str | None:
+    if isinstance(auth, dict) and auth.get("token"):
+        raw = str(auth["token"]).strip()
+        return raw.removeprefix("Bearer ").strip()
+
+    auth_header = environ.get("HTTP_AUTHORIZATION")
+    if isinstance(auth_header, str) and auth_header.lower().startswith("bearer "):
+        return auth_header[7:].strip()
+
+    query_str = environ.get("QUERY_STRING", "")
+    if isinstance(query_str, str) and "token=" in query_str:
+        for part in query_str.split("&"):
+            if part.startswith("token="):
+                return part.split("=", 1)[1].strip()
+    return None
+
+
+def create_fastapi_app(
+    orchestrator: JarvisOrchestrator | None = None,
+    sio: socketio.AsyncServer | None = None,
+    rate_limiter: SlidingWindowRateLimiter | None = None,
+) -> FastAPI:
+    """Create the configured FastAPI application with attached Socket.IO server and DB state."""
+    orch = orchestrator or JarvisOrchestrator()
+    sio_server = sio or socketio.AsyncServer(async_mode="asgi", cors_allowed_origins="*")
+    limiter = rate_limiter or SlidingWindowRateLimiter(
+        max_requests=settings.TABLET_INGEST_RATE_LIMIT_PER_MINUTE,
+        window_seconds=60,
+    )
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        orch.memory.initialize()
+        jarvis_logger.info("Jarvis Web API lifespan initialized PostgreSQL schema")
+        yield
+
+    api = FastAPI(
+        title=f"{settings.PROJECT_NAME} Web & Household Core API",
+        version="1.0.0",
+        lifespan=lifespan,
+    )
+    api.state.orchestrator = orch
+    api.state.db = orch.memory.db
+    api.state.sio = sio_server
+    api.state.ingest_rate_limiter = limiter
+
+    @sio_server.event
+    async def connect(sid: str, environ: dict[str, Any], auth: dict[str, Any] | None = None) -> bool:
+        token = _extract_socket_token(environ, auth)
+        if not token:
+            jarvis_logger.bind(sid=sid).warning("Rejected Socket.IO connection without JWT token")
+            return False
+        try:
+            user = authenticate_jwt_user(token, orch.memory.db)
+        except HTTPException as exc:
+            jarvis_logger.bind(sid=sid, detail=exc.detail).warning("Rejected unauthorized Socket.IO connection")
+            return False
+
+        uid = int(user["id"])
+        await sio_server.save_session(sid, {"user_id": uid, "role": user.get("role", "member")})
+        await sio_server.enter_room(sid, f"user:{uid}")
+        await sio_server.enter_room(sid, "household")
+        jarvis_logger.bind(sid=sid, user_id=uid).info("Authenticated Socket.IO client connected")
+        return True
+
+    @sio_server.event
+    async def disconnect(sid: str) -> None:
+        jarvis_logger.bind(sid=sid).debug("Socket.IO client disconnected")
+
+    @api.get("/api/health", tags=["health"])
+    def healthcheck() -> dict[str, str]:
+        return {"status": "ok", "service": settings.PROJECT_NAME}
+
+    api.include_router(auth_router)
+    api.include_router(core_router)
+    api.include_router(ingest_router)
+    return api
+
+
+def create_asgi_app(
+    orchestrator: JarvisOrchestrator | None = None,
+    sio: socketio.AsyncServer | None = None,
+    rate_limiter: SlidingWindowRateLimiter | None = None,
+) -> socketio.ASGIApp:
+    """Wrap FastAPI with Socket.IO ASGIApp for Uvicorn / Hypercorn."""
+    api = create_fastapi_app(
+        orchestrator=orchestrator,
+        sio=sio,
+        rate_limiter=rate_limiter,
+    )
+    return socketio.ASGIApp(api.state.sio, other_asgi_app=api)
+
+
+fastapi_app = create_fastapi_app()
+app = socketio.ASGIApp(fastapi_app.state.sio, other_asgi_app=fastapi_app)

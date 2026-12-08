@@ -148,13 +148,22 @@ def test_env_example_exists_and_has_no_real_credentials():
         "LOCAL_LLM_BASE_URL",
         "LOCAL_MODEL",
         "TELEGRAM_BOT_TOKEN",
+        "API_HOST",
+        "API_PORT",
         "JWT_SECRET_KEY",
+        "JWT_EXPIRE_MINUTES",
+        "TABLET_BRIDGE_TOKEN",
     ):
         assert expected_key in parsed, f".env.example missing documented key: {expected_key}"
 
     assert parsed["LLM_API_KEY"] == "", ".env.example LLM_API_KEY must remain empty"
     assert parsed["TELEGRAM_BOT_TOKEN"] == "", ".env.example TELEGRAM_BOT_TOKEN must remain empty"
-    assert parsed["JWT_SECRET_KEY"] == "", ".env.example JWT_SECRET_KEY must remain empty"
+    assert parsed["JWT_SECRET_KEY"] == "" or parsed["JWT_SECRET_KEY"].startswith("CHANGE_ME"), (
+        ".env.example JWT_SECRET_KEY must remain empty or use a CHANGE_ME placeholder"
+    )
+    assert parsed["TABLET_BRIDGE_TOKEN"] == "" or parsed["TABLET_BRIDGE_TOKEN"].startswith("CHANGE_ME"), (
+        ".env.example TABLET_BRIDGE_TOKEN must remain empty or use a CHANGE_ME placeholder"
+    )
     assert "CHANGE_ME" in parsed["DATABASE_URL"], ".env.example DATABASE_URL must use a placeholder password"
 
 

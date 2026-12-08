@@ -10,4 +10,9 @@ pytest-asyncio>=0.23.5
 rich>=13.7.0
 pypdf>=4.0.0
 python-telegram-bot>=21.0
+fastapi>=0.110.0
+uvicorn[standard]>=0.29.0
+python-socketio>=5.11.0
+PyJWT>=2.8.0
+bcrypt>=4.1.2
 
