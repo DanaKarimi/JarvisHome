@@ -129,13 +129,12 @@ def test_heartbeat_consumes_scanner_queue_and_archives(tmp_path: Path):
         sent_messages.append((chat_id, text))
         return True
 
-    def fake_llm(tier: str, model: str, prompt: str, system_prompt: str | None = None) -> str:
-        assert len(prompt.split()) < 300  # compact <400 token prompt
-        return "روند بیت‌کوین صعودی است؛ مدیریت ریسک و حد ضرر را رعایت کنید."
+    def fail_if_llm_called(*args, **kwargs):
+        raise AssertionError("BrainRouter must NOT be called for deterministic crypto alerts")
 
     dummy_mem = _DummyMemory(users=[{"id": 1, "username": "dana", "display_name": "Dana", "telegram_id": 123456789}])
     dummy_traces = _DummyTraces()
-    brain = BrainRouter(memory_manager=dummy_mem, llm_caller=fake_llm)
+    brain = BrainRouter(memory_manager=dummy_mem, llm_caller=fail_if_llm_called)
 
     hb = CognitiveHeartbeat(
         memory_manager=dummy_mem,
@@ -157,37 +156,29 @@ def test_heartbeat_consumes_scanner_queue_and_archives(tmp_path: Path):
     assert "قیمت ورود:" in sent_messages[0][1]
     assert "حد ضرر (SL):" in sent_messages[0][1]
     assert "مبلغ پیشنهادی ورود (اهرم 1x):" in sent_messages[0][1]
+    assert "معاملات باز فعلی:" in sent_messages[0][1]
     assert "BINANCE:ETHUSDT.P" in sent_messages[0][1]
-    assert "روند بیت‌کوین صعودی است" in sent_messages[0][1]
     assert not ev_file.exists()
     assert (qdir / "archive" / "event_1700000000.json").exists()
 
 
-def test_heartbeat_skips_offline_leak_and_garbled_llm_commentary(tmp_path: Path):
+def test_heartbeat_renders_health_outage_and_recovery_deterministically(tmp_path: Path):
     qdir = tmp_path / "scanner_queue"
     qdir.mkdir(parents=True)
-    event = {
-        "event_type": "signal_alert",
-        "timestamp_unix": 1700000001,
-        "btc_regime": {"regime": "Bearish Trend", "price": 46000.0, "funding_rate_pct": -0.002},
-        "qualified_majors": [
-            {
-                "ticker": "LTC",
-                "direction": "SHORT",
-                "trigger": "High-Volume Value Pullback",
-                "entry": 35.0,
-                "sl": 36.05,
-                "sl_distance_pct": 3.0,
-                "tp1": 33.425,
-                "tp2": 32.375,
-                "position_usdt": 66.67,
-                "best_pf": 1.55,
-                "tradingview_url": "https://www.tradingview.com/chart/?symbol=BINANCE:LTCUSDT.P",
-            }
-        ],
-        "qualified_memes": [],
+    outage_ev = {
+        "event_type": "scanner_health_alert",
+        "status": "outage",
+        "consecutive_failures": 6,
+        "last_error": "NetworkError: fapi.binance.com",
+        "last_success_utc": "2026-12-23T11:31:35Z",
     }
-    (qdir / "event_1700000001.json").write_text(json.dumps(event), encoding="utf-8")
+    recovery_ev = {
+        "event_type": "scanner_health_alert",
+        "status": "recovered",
+        "previous_failures": 6,
+    }
+    (qdir / "event_1.json").write_text(json.dumps(outage_ev), encoding="utf-8")
+    (qdir / "event_2.json").write_text(json.dumps(recovery_ev), encoding="utf-8")
 
     sent_messages = []
 
@@ -195,11 +186,11 @@ def test_heartbeat_skips_offline_leak_and_garbled_llm_commentary(tmp_path: Path)
         sent_messages.append((chat_id, text))
         return True
 
-    def garbled_llm(tier: str, model: str, prompt: str, system_prompt: str | None = None) -> str:
-        return "[Offline Local Fallback] System operational offline und der Markt ist gut."
+    def fail_if_llm_called(*args, **kwargs):
+        raise AssertionError("BrainRouter must NOT be called for health alerts")
 
     dummy_mem = _DummyMemory(users=[{"id": 1, "username": "dana", "display_name": "Dana", "telegram_id": 123456789}])
-    brain = BrainRouter(memory_manager=dummy_mem, llm_caller=garbled_llm)
+    brain = BrainRouter(memory_manager=dummy_mem, llm_caller=fail_if_llm_called)
     hb = CognitiveHeartbeat(
         memory_manager=dummy_mem,
         governor=object(),
@@ -211,12 +202,10 @@ def test_heartbeat_skips_offline_leak_and_garbled_llm_commentary(tmp_path: Path)
     )
 
     hb.consume_scanner_queue()
-    assert len(sent_messages) == 1
-    msg = sent_messages[0][1]
-    assert "فروش (SHORT)" in msg
-    assert "برگشت از مقاومت/حمایت با حجم بالا" in msg
-    assert "Offline Local Fallback" not in msg
-    assert "نکته جارویس" not in msg
+    assert len(sent_messages) == 2
+    assert "هشدار قطع ارتباط اسکنر کریپتو" in sent_messages[0][1]
+    assert "6 ساعت" in sent_messages[0][1]
+    assert "مجدداً برقرار شد" in sent_messages[1][1]
 
 
 def test_orchestrator_compound_crypto_routing_positive_and_negative():

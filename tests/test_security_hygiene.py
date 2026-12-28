@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 import re
+import subprocess
 from config.settings import settings
 
 
@@ -182,3 +183,18 @@ def test_deploy_script_and_modular_scaffolding():
 
     for scaffold_dir in ("api", "iot", "web", "tablet-bridge"):
         assert (REPO_ROOT / scaffold_dir).is_dir(), f"Missing modular scaffolding directory: {scaffold_dir}/"
+
+
+def test_git_never_tracks_uploads_or_web_build_artifacts():
+    """Confirm uploads/, web/node_modules/, and web/dist/ contain zero Git-tracked files."""
+    if not (REPO_ROOT / ".git").exists():
+        return
+    result = subprocess.run(
+        ["git", "ls-files", "uploads/", "web/node_modules/", "web/dist/"],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    tracked = [line.strip() for line in result.stdout.splitlines() if line.strip()]
+    assert not tracked, f"Forbidden runtime/build artifacts tracked by Git: {tracked}"

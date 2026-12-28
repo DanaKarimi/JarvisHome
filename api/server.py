@@ -5,10 +5,13 @@ from __future__ import annotations
 from contextlib import asynccontextmanager
 from typing import Any
 from fastapi import FastAPI, HTTPException
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 import socketio
 from api.auth import authenticate_jwt_user
 from api.routes_auth import router as auth_router
 from api.routes_core import router as core_router
+from api.routes_floorplan import router as floorplan_router
 from api.routes_ingest import SlidingWindowRateLimiter, router as ingest_router
 from api.routes_iot import router as iot_router
 from config.settings import settings
@@ -17,6 +20,7 @@ from core.orchestrator import JarvisOrchestrator
 from iot.anomaly_detector import HouseholdAnomalyDetector
 from iot.manager import SmartHomeManager
 from iot.pattern_discovery import PatternDiscoveryEngine
+from multimodal.floorplan_extractor import FloorplanVisionExtractor
 
 
 def _extract_socket_token(environ: dict[str, Any], auth: dict[str, Any] | None) -> str | None:
@@ -43,6 +47,7 @@ def create_fastapi_app(
     smart_home: SmartHomeManager | None = None,
     pattern_engine: PatternDiscoveryEngine | None = None,
     anomaly_detector: HouseholdAnomalyDetector | None = None,
+    floorplan_extractor: FloorplanVisionExtractor | None = None,
 ) -> FastAPI:
     """Create the configured FastAPI application with attached Socket.IO server, IoT manager, and DB state."""
     orch = orchestrator or JarvisOrchestrator()
@@ -62,16 +67,21 @@ def create_fastapi_app(
         sio=sio_server,
         trace_manager=orch.traces,
     )
+    fp_extractor = floorplan_extractor or FloorplanVisionExtractor(
+        multimodal_processor=orch.multimodal,
+        brain_router=orch.brain,
+    )
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         orch.memory.initialize()
+        (settings.BASE_DIR / "uploads" / "floorplans").mkdir(parents=True, exist_ok=True)
         jarvis_logger.info("Jarvis Web API lifespan initialized PostgreSQL schema")
         yield
 
     api = FastAPI(
         title=f"{settings.PROJECT_NAME} Web & Household Core API",
-        version="2.0.0",
+        version="3.0.0",
         lifespan=lifespan,
     )
     api.state.orchestrator = orch
@@ -81,6 +91,7 @@ def create_fastapi_app(
     api.state.smart_home = sh_manager
     api.state.pattern_engine = pat_engine
     api.state.anomaly_detector = anom_detector
+    api.state.floorplan_extractor = fp_extractor
 
     @sio_server.event
     async def connect(sid: str, environ: dict[str, Any], auth: dict[str, Any] | None = None) -> bool:
@@ -116,6 +127,29 @@ def create_fastapi_app(
     api.include_router(core_router)
     api.include_router(ingest_router)
     api.include_router(iot_router)
+    api.include_router(floorplan_router)
+
+    web_dist = settings.BASE_DIR / "web" / "dist"
+    if web_dist.is_dir():
+        assets_dir = web_dist / "assets"
+        if assets_dir.is_dir():
+            api.mount("/assets", StaticFiles(directory=str(assets_dir)), name="web_assets")
+
+        web_dist_resolved = web_dist.resolve()
+
+        @api.get("/{full_path:path}", include_in_schema=False)
+        def serve_pwa_spa(full_path: str):
+            if full_path == "api" or full_path.startswith("api/"):
+                raise HTTPException(status_code=404, detail="API endpoint not found")
+            if full_path:
+                candidate = (web_dist / full_path).resolve()
+                if candidate.is_relative_to(web_dist_resolved) and candidate.is_file():
+                    return FileResponse(str(candidate))
+            index_file = web_dist / "index.html"
+            if index_file.is_file():
+                return FileResponse(str(index_file))
+            raise HTTPException(status_code=404, detail="Frontend build not found")
+
     return api
 
 
@@ -126,6 +160,7 @@ def create_asgi_app(
     smart_home: SmartHomeManager | None = None,
     pattern_engine: PatternDiscoveryEngine | None = None,
     anomaly_detector: HouseholdAnomalyDetector | None = None,
+    floorplan_extractor: FloorplanVisionExtractor | None = None,
 ) -> socketio.ASGIApp:
     """Wrap FastAPI with Socket.IO ASGIApp for Uvicorn / Hypercorn."""
     api = create_fastapi_app(
@@ -135,6 +170,7 @@ def create_asgi_app(
         smart_home=smart_home,
         pattern_engine=pattern_engine,
         anomaly_detector=anomaly_detector,
+        floorplan_extractor=floorplan_extractor,
     )
     return socketio.ASGIApp(api.state.sio, other_asgi_app=api)
 

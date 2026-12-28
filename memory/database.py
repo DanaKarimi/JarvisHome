@@ -218,6 +218,17 @@ CREATE TABLE IF NOT EXISTS learned_routines (
 );
 
 CREATE INDEX IF NOT EXISTS idx_learned_routines_status ON learned_routines(status, confidence DESC);
+
+CREATE TABLE IF NOT EXISTS floorplans (
+    id SERIAL PRIMARY KEY,
+    name VARCHAR(150) NOT NULL DEFAULT 'Home Floorplan',
+    layout_json JSONB NOT NULL DEFAULT '{{"canvas": {{"width": 1200, "height": 800, "grid_size": 20}}, "rooms": [], "device_pins": []}}'::jsonb,
+    is_active BOOLEAN NOT NULL DEFAULT TRUE,
+    updated_by INTEGER NULL REFERENCES users(id) ON DELETE SET NULL,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_floorplans_active ON floorplans(is_active, updated_at DESC);
 """
 
 
@@ -1660,6 +1671,123 @@ class DatabaseManager:
                 cur.execute(sql, (st, int(routine_id)))
                 row = cur.fetchone()
                 return dict(row) if row else None
+
+    # -------------------------------------------------------------------------
+    # Floorplan Persistence (Phase 3 — Zero Hardcoded House Templates)
+    # -------------------------------------------------------------------------
+    @staticmethod
+    def default_empty_floorplan_layout() -> dict[str, Any]:
+        """Return an empty editable 2D canvas layout with zero hardcoded rooms."""
+        return {
+            "canvas": {"width": 1200, "height": 800, "grid_size": 20},
+            "rooms": [],
+            "device_pins": [],
+        }
+
+    @classmethod
+    def _normalize_floorplan_layout(cls, layout_json: dict[str, Any] | None) -> dict[str, Any]:
+        base = cls.default_empty_floorplan_layout()
+        if not isinstance(layout_json, dict):
+            return base
+        canvas_raw = layout_json.get("canvas")
+        canvas = dict(base["canvas"])
+        if isinstance(canvas_raw, dict):
+            for key in ("width", "height", "grid_size"):
+                val = canvas_raw.get(key)
+                if isinstance(val, (int, float)) and val > 0:
+                    canvas[key] = int(val)
+        rooms = list(layout_json.get("rooms")) if isinstance(layout_json.get("rooms"), list) else []
+        device_pins = (
+            list(layout_json.get("device_pins"))
+            if isinstance(layout_json.get("device_pins"), list)
+            else []
+        )
+        return {
+            "canvas": canvas,
+            "rooms": rooms,
+            "device_pins": device_pins,
+        }
+
+    def get_active_floorplan(self) -> dict[str, Any]:
+        """
+        Return the active floorplan row from PostgreSQL, or a non-persisted
+        empty editable canvas default when none exists yet.
+        """
+        sql = """
+        SELECT id, name, layout_json, is_active, updated_by, updated_at
+        FROM floorplans
+        WHERE is_active = TRUE
+        ORDER BY updated_at DESC, id DESC
+        LIMIT 1;
+        """
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(sql)
+                row = cur.fetchone()
+                if not row:
+                    return {
+                        "id": None,
+                        "name": "Home Floorplan",
+                        "layout_json": self.default_empty_floorplan_layout(),
+                        "is_active": True,
+                        "updated_by": None,
+                        "updated_at": None,
+                    }
+                data = dict(row)
+                data["layout_json"] = self._normalize_floorplan_layout(data.get("layout_json"))
+                return data
+
+    def save_active_floorplan(
+        self,
+        layout_json: dict[str, Any],
+        name: str = "Home Floorplan",
+        updated_by: int | None = None,
+    ) -> dict[str, Any]:
+        """Persist or update the active floorplan layout atomically."""
+        normalized_layout = self._normalize_floorplan_layout(layout_json)
+        clean_name = (name or "Home Floorplan").strip() or "Home Floorplan"
+        select_sql = """
+        SELECT id
+        FROM floorplans
+        WHERE is_active = TRUE
+        ORDER BY updated_at DESC, id DESC
+        LIMIT 1
+        FOR UPDATE;
+        """
+        update_sql = """
+        UPDATE floorplans
+        SET name = %s,
+            layout_json = %s,
+            updated_by = %s,
+            updated_at = NOW()
+        WHERE id = %s
+        RETURNING id, name, layout_json, is_active, updated_by, updated_at;
+        """
+        insert_sql = """
+        INSERT INTO floorplans (name, layout_json, is_active, updated_by, updated_at)
+        VALUES (%s, %s, TRUE, %s, NOW())
+        RETURNING id, name, layout_json, is_active, updated_by, updated_at;
+        """
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(select_sql)
+                existing = cur.fetchone()
+                if existing:
+                    cur.execute(
+                        update_sql,
+                        (clean_name, Jsonb(normalized_layout), updated_by, int(existing["id"])),
+                    )
+                else:
+                    cur.execute(
+                        insert_sql,
+                        (clean_name, Jsonb(normalized_layout), updated_by),
+                    )
+                row = cur.fetchone()
+                assert row is not None
+                out = dict(row)
+                out["layout_json"] = self._normalize_floorplan_layout(out.get("layout_json"))
+                return out
+
 
 
 

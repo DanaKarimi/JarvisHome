@@ -342,29 +342,46 @@ class CognitiveHeartbeat:
         return users[0] if users else None
 
     @staticmethod
-    def _build_scanner_prompt_and_details(event: dict[str, Any]) -> tuple[str, str, str]:
-        """Build a compact (<400 tokens) LLM prompt, strict Persian system prompt, and structured details card."""
+    def _render_deterministic_scanner_card(event: dict[str, Any]) -> str:
+        """Render a clean, 100% deterministic Persian Telegram card (zero LLM calls/hallucinations)."""
         etype = str(event.get("event_type", "signal_alert"))
+
+        if etype == "scanner_health_alert":
+            status = str(event.get("status", "outage"))
+            if status == "recovered":
+                prev = int(event.get("previous_failures") or 0)
+                return (
+                    "✅ ارتباط اسکنر کریپتو مجدداً برقرار شد\n"
+                    f"• اسکن ساعتی پس از {prev} خطای متوالی دوباره با موفقیت انجام شد."
+                )
+            fails = int(event.get("consecutive_failures") or 0)
+            last_err = str(event.get("last_error") or "خطای شبکه")[:160]
+            last_ok = event.get("last_success_utc") or "نامشخص"
+            return (
+                "⚠️ هشدار قطع ارتباط اسکنر کریپتو\n"
+                f"• تعداد خطای متوالی: {fails} ساعت پشت‌سرهم\n"
+                f"• آخرین اسکن موفق (UTC): {last_ok}\n"
+                f"• علت خطا: {last_err}\n"
+                "• لطفاً وضعیت نود VPN (Hiddify) را روی سرور بررسی کنید."
+            )
+
         btc = event.get("btc_regime") or {}
         btc_regime_fa = _persian_regime(str(btc.get("regime", "")))
         btc_price_str = f"${_fmt_num(btc.get('price'))}"
         btc_funding = float(btc.get("funding_rate_pct") or 0.0)
-
-        strict_system_prompt = (
-            "You are Jarvis, a disciplined crypto futures trading assistant. "
-            "Write STRICTLY in natural, fluent Persian (فارسی) — maximum 2 short sentences. "
-            "Do NOT use German, English sentences, or mixed-language words. "
-            "Never confuse Bitcoin's price with the altcoin's price. "
-            "Never output system status or offline notices."
-        )
+        open_cnt = event.get("open_positions_count")
+        max_open = event.get("max_open_positions", 2)
+        if open_cnt is None:
+            open_cnt = (event.get("scorecard") or {}).get("open", 0)
+        open_str = f"{open_cnt}/{max_open}"
 
         if etype == "signal_alert":
             setups = (event.get("qualified_majors") or []) + (event.get("qualified_memes") or [])
             cards: list[str] = [
-                "🚨 سیگنال جدید فیوچرز بایننس",
+                "🚨 سیگنال جدید فیوچرز بایننس (حالت تمرینی / Paper)",
                 f"📊 وضعیت بیت‌کوین: {btc_regime_fa} ({btc_price_str} | فاندینگ {btc_funding:+.4f}%)",
+                f"📂 معاملات باز فعلی: {open_str}",
             ]
-            prompt_items: list[str] = []
             for s in setups[:1]:
                 ticker = str(s.get("ticker", ""))
                 direction_fa = _persian_direction(str(s.get("direction", "")))
@@ -389,36 +406,17 @@ class CognitiveHeartbeat:
                     f"• مبلغ پیشنهادی ورود (اهرم 1x): ${size_usdt:.2f}\n"
                     f"• نمودار: {s.get('tradingview_url', '')}"
                 )
-                prompt_items.append(
-                    f"Altcoin={ticker}, Direction={s.get('direction')}, Entry={_fmt_num(entry_val)}, "
-                    f"SL_distance={sl_pct_str}, Backtest_PF={pf}"
-                )
+            return "\n".join(cards)
 
-            details_block = "\n".join(cards)
-            compact_prompt = (
-                "Write at most 2 short sentences in pure Persian (فارسی) giving disciplined risk commentary "
-                "for this single altcoin setup (do NOT confuse BTC price with the altcoin price).\n"
-                f"BTC Regime: {btc.get('regime')} (BTC=${_fmt_num(btc.get('price'))})\n"
-                + "\n".join(prompt_items)
-            )
-            return compact_prompt, strict_system_prompt, details_block
-
-        # daily_midnight_summary (or fallback)
+        # daily_midnight_summary
         sc = event.get("scorecard") or {}
         wr = f"{sc['win_rate']:.1f}%" if sc.get("win_rate") is not None else "بدون معامله بسته"
-        details_block = (
+        return (
             f"🌙 جمع‌بندی نیمه‌شب بازار کریپتو ({event.get('generated_at_tehran', 'تهران 00:00')})\n"
             f"• وضعیت بیت‌کوین: {btc_regime_fa} ({btc_price_str} | فاندینگ {btc_funding:+.4f}%)\n"
-            f"• وین‌ریت ژورنال: {wr} | برد: {sc.get('wins', 0)} | باخت: {sc.get('losses', 0)} | باز: {sc.get('open', 0)}\n"
-            f"• سیگنال فعال: {event.get('qualified_count', 0)}"
+            f"• وین‌ریت ژورنال: {wr} | برد: {sc.get('wins', 0)} | باخت: {sc.get('losses', 0)}\n"
+            f"• معاملات باز: {open_str} | سیگنال فعال این ساعت: {event.get('qualified_count', 0)}"
         )
-        compact_prompt = (
-            "Write at most 2 short sentences in pure Persian (فارسی) summarizing the 24-hour BTC regime "
-            "and paper-trading scorecard.\n"
-            f"BTC={btc.get('regime')} (${_fmt_num(btc.get('price'))}), WinRate={wr}, "
-            f"Wins={sc.get('wins', 0)}, Losses={sc.get('losses', 0)}, Open={sc.get('open', 0)}"
-        )
-        return compact_prompt, strict_system_prompt, details_block
 
     def consume_scanner_queue(self, now: datetime | None = None) -> list[dict[str, Any]]:
         """Consume queued JSON events from `data/scanner_queue/`, send Persian Telegram alerts, and archive."""
@@ -461,35 +459,8 @@ class CognitiveHeartbeat:
                 os.replace(fpath, dest)
                 continue
 
-            prompt, sys_prompt, details_block = self._build_scanner_prompt_and_details(event)
-            commentary = ""
-            brain_meta: dict[str, Any] = {}
-            if self.brain is not None:
-                try:
-                    brain_out = self.brain.generate(
-                        user_id=admin_uid,
-                        prompt=prompt,
-                        task_type="briefing",
-                        system_prompt=sys_prompt,
-                        max_tokens=200,
-                    )
-                    candidate = str(brain_out.get("response") or "").strip()
-                    brain_meta = {
-                        "provider": brain_out.get("provider"),
-                        "model": brain_out.get("model"),
-                        "tier": brain_out.get("tier"),
-                    }
-                    if _is_clean_persian_commentary(candidate, brain_out):
-                        commentary = candidate
-                    else:
-                        jarvis_logger.bind(
-                            provider=brain_out.get("provider"),
-                            sample=candidate[:80],
-                        ).info("Skipped low-quality or offline fallback LLM commentary for crypto alert")
-                except Exception as exc:
-                    jarvis_logger.bind(error=str(exc)).warning("BrainRouter failed on scanner alert; sending structured details only")
-
-            final_text = f"{details_block}\n\n🧠 نکته جارویس:\n{commentary}" if commentary else details_block
+            # Deterministic Python rendering (no LLM call -> zero hallucinations, zero tokens)
+            final_text = self._render_deterministic_scanner_card(event)
             sent = False
             if chat_id is not None:
                 sent = bool(self._telegram_sender(int(chat_id), final_text))
@@ -506,11 +477,11 @@ class CognitiveHeartbeat:
                         "file": fpath.name,
                         "event_type": event.get("event_type"),
                         "chat_id": chat_id,
-                        **brain_meta,
+                        "renderer": "deterministic_python",
                     },
                     reasoning_steps=[
                         f"Consumed atomic scanner drop-box event '{fpath.name}'.",
-                        "Generated compact Persian trading commentary via BrainRouter (task_type='briefing', max_tokens=200).",
+                        "Rendered deterministic Persian Telegram card purely in Python (no LLM call).",
                         f"Delivered Telegram alert (sent={sent}) and archived event file.",
                     ],
                     final_decision=f"Processed scanner event '{event.get('event_type')}' (sent={sent}).",
