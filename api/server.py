@@ -11,12 +11,14 @@ import socketio
 from api.auth import authenticate_jwt_user
 from api.routes_auth import router as auth_router
 from api.routes_core import router as core_router
+from api.routes_family import router as family_router
 from api.routes_floorplan import router as floorplan_router
 from api.routes_ingest import SlidingWindowRateLimiter, router as ingest_router
 from api.routes_iot import router as iot_router
 from config.settings import settings
 from core.logger import jarvis_logger
 from core.orchestrator import JarvisOrchestrator
+from family.handshake import AgentHandshakeManager
 from iot.anomaly_detector import HouseholdAnomalyDetector
 from iot.manager import SmartHomeManager
 from iot.pattern_discovery import PatternDiscoveryEngine
@@ -48,6 +50,7 @@ def create_fastapi_app(
     pattern_engine: PatternDiscoveryEngine | None = None,
     anomaly_detector: HouseholdAnomalyDetector | None = None,
     floorplan_extractor: FloorplanVisionExtractor | None = None,
+    handshake_manager: AgentHandshakeManager | None = None,
 ) -> FastAPI:
     """Create the configured FastAPI application with attached Socket.IO server, IoT manager, and DB state."""
     orch = orchestrator or JarvisOrchestrator()
@@ -71,6 +74,11 @@ def create_fastapi_app(
         multimodal_processor=orch.multimodal,
         brain_router=orch.brain,
     )
+    hs_manager = handshake_manager or AgentHandshakeManager(
+        db_manager=orch.memory.db,
+        governor=orch.governor,
+        trace_manager=orch.traces,
+    )
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -81,7 +89,7 @@ def create_fastapi_app(
 
     api = FastAPI(
         title=f"{settings.PROJECT_NAME} Web & Household Core API",
-        version="3.0.0",
+        version="4.0.0",
         lifespan=lifespan,
     )
     api.state.orchestrator = orch
@@ -92,6 +100,7 @@ def create_fastapi_app(
     api.state.pattern_engine = pat_engine
     api.state.anomaly_detector = anom_detector
     api.state.floorplan_extractor = fp_extractor
+    api.state.handshake_manager = hs_manager
 
     @sio_server.event
     async def connect(sid: str, environ: dict[str, Any], auth: dict[str, Any] | None = None) -> bool:
@@ -125,6 +134,7 @@ def create_fastapi_app(
 
     api.include_router(auth_router)
     api.include_router(core_router)
+    api.include_router(family_router)
     api.include_router(ingest_router)
     api.include_router(iot_router)
     api.include_router(floorplan_router)
@@ -161,6 +171,7 @@ def create_asgi_app(
     pattern_engine: PatternDiscoveryEngine | None = None,
     anomaly_detector: HouseholdAnomalyDetector | None = None,
     floorplan_extractor: FloorplanVisionExtractor | None = None,
+    handshake_manager: AgentHandshakeManager | None = None,
 ) -> socketio.ASGIApp:
     """Wrap FastAPI with Socket.IO ASGIApp for Uvicorn / Hypercorn."""
     api = create_fastapi_app(
@@ -171,6 +182,7 @@ def create_asgi_app(
         pattern_engine=pattern_engine,
         anomaly_detector=anomaly_detector,
         floorplan_extractor=floorplan_extractor,
+        handshake_manager=handshake_manager,
     )
     return socketio.ASGIApp(api.state.sio, other_asgi_app=api)
 

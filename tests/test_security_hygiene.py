@@ -107,6 +107,8 @@ def test_gitignore_excludes_sensitive_paths():
         ".pytest_cache/",
         "web/node_modules/",
         "web/dist/",
+        "*.tsbuildinfo",
+        "web/tsconfig.tsbuildinfo",
     }
     missing = sorted(required_entries - lines)
     assert not missing, f".gitignore is missing required security/hygiene entries: {missing}"

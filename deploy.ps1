@@ -34,6 +34,7 @@ try {
         --exclude="web/node_modules" `
         --exclude="dist" `
         --exclude="web/dist" `
+        --exclude="*.tsbuildinfo" `
         --exclude="*.key" `
         --exclude="*.pem" `
         --exclude="*.db" `

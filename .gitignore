@@ -37,6 +37,8 @@ node_modules/
 dist/
 web/node_modules/
 web/dist/
+*.tsbuildinfo
+web/tsconfig.tsbuildinfo
 tablet-bridge/build/
 tablet-bridge/.gradle/
 

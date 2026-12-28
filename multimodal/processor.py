@@ -28,7 +28,7 @@ class MultimodalProcessor:
       isolated workspace (`UserWorkspace`), cloud-first with local fallback hook.
     """
 
-    AUDIO_EXTENSIONS = {".ogg", ".wav", ".mp3", ".m4a", ".flac"}
+    AUDIO_EXTENSIONS = {".ogg", ".wav", ".mp3", ".m4a", ".flac", ".webm"}
     IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp"}
     DOCUMENT_EXTENSIONS = {".pdf", ".txt", ".md", ".csv", ".json"}
 

@@ -14,11 +14,9 @@ import {
   Eye,
   Lightbulb,
   Lock,
-  LogOut,
   MapPin,
   PencilRuler,
   Plus,
-  Radar,
   Radio,
   Save,
   ShieldAlert,
@@ -27,25 +25,23 @@ import {
   Trash2,
   Tv,
   Upload,
-  Wifi,
-  WifiOff,
+  X,
   Zap,
 } from "lucide-react";
 import {
   controlDevice,
   extractFloorplanFromImage,
   fetchActiveFloorplan,
-  fetchDashboardOverview,
-  resolveApproval,
   saveActiveFloorplan,
   updateDeviceMetadata,
 } from "../lib/api";
-import { connectRadarSocket } from "../lib/socket";
 import type {
+  AnomalyAlert,
   ApprovalRequest,
   AutonomyMode,
   DevicePin,
   FloorplanLayout,
+  FloorplanRecord,
   FloorplanRoom,
   HouseholdEvent,
   IoTDevice,
@@ -54,9 +50,17 @@ import type {
 import { isDeviceActive, RoomInspectorDrawer } from "./RoomInspectorDrawer";
 
 interface FloorplanWorkspaceProps {
-  token: string;
   user: UserProfile;
-  onLogout: () => void;
+  devices: IoTDevice[];
+  events: HouseholdEvent[];
+  pendingApprovals: ApprovalRequest[];
+  anomalies: AnomalyAlert[];
+  latestFloorplanPush: FloorplanRecord | null;
+  onDevicesChange: (devices: IoTDevice[]) => void;
+  onEventsChange: (events: HouseholdEvent[]) => void;
+  onApprovalCreated: (req: ApprovalRequest) => void;
+  onResolveApproval: (approvalId: number, approved: boolean) => Promise<void>;
+  onDismissAnomaly: (anomalyId: string) => void;
 }
 
 const ROOM_COLOR_SWATCHES = [
@@ -160,15 +164,23 @@ type DragState =
       origY: number;
     };
 
-export function FloorplanWorkspace({ token, user, onLogout }: FloorplanWorkspaceProps) {
+export function FloorplanWorkspace({
+  user,
+  devices,
+  events,
+  pendingApprovals,
+  anomalies,
+  latestFloorplanPush,
+  onDevicesChange,
+  onEventsChange,
+  onApprovalCreated,
+  onResolveApproval,
+  onDismissAnomaly,
+}: FloorplanWorkspaceProps) {
   const [mode, setMode] = useState<"radar" | "editor">("radar");
   const [floorplanName, setFloorplanName] = useState("Home Floorplan");
   const [savedLayout, setSavedLayout] = useState<FloorplanLayout>(DEFAULT_LAYOUT);
   const [draftLayout, setDraftLayout] = useState<FloorplanLayout>(DEFAULT_LAYOUT);
-  const [devices, setDevices] = useState<IoTDevice[]>([]);
-  const [events, setEvents] = useState<HouseholdEvent[]>([]);
-  const [pendingApprovals, setPendingApprovals] = useState<ApprovalRequest[]>([]);
-  const [socketConnected, setSocketConnected] = useState(false);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [extracting, setExtracting] = useState(false);
@@ -197,89 +209,39 @@ export function FloorplanWorkspace({ token, user, onLogout }: FloorplanWorkspace
   const canvasW = activeLayout.canvas.width || 1200;
   const canvasH = activeLayout.canvas.height || 800;
 
-  const hydrate = useCallback(async () => {
-    try {
-      const [fpData, overview] = await Promise.all([
-        fetchActiveFloorplan(),
-        fetchDashboardOverview().catch(() => null),
-      ]);
-      setFloorplanName(fpData.floorplan.name || "Home Floorplan");
-      setSavedLayout(fpData.floorplan.layout_json || DEFAULT_LAYOUT);
-      setDraftLayout(fpData.floorplan.layout_json || DEFAULT_LAYOUT);
-      setDevices(fpData.devices || []);
-      setEvents(fpData.household_events || []);
-      if (overview?.pending_approvals) {
-        setPendingApprovals(overview.pending_approvals);
-      }
-      setHasUnsavedChanges(false);
-    } catch (err) {
-      showToast("error", err instanceof Error ? err.message : "Failed to load floorplan state");
-    } finally {
-      setLoading(false);
-    }
-  }, [showToast]);
-
   useEffect(() => {
-    hydrate();
-  }, [hydrate]);
-
-  useEffect(() => {
-    const socket = connectRadarSocket(token, {
-      onStatusChange: (connected) => setSocketConnected(connected),
-      onDeviceStateUpdated: (updatedDev) => {
-        setDevices((prev) => {
-          const exists = prev.some((d) => d.device_key === updatedDev.device_key);
-          if (!exists) return [...prev, updatedDev];
-          return prev.map((d) =>
-            d.device_key === updatedDev.device_key ? { ...d, ...updatedDev } : d,
-          );
-        });
-      },
-      onHouseholdEvent: (ev) => {
-        setEvents((prev) => [ev, ...prev].slice(0, 30));
-      },
-      onFloorplanUpdated: (fp) => {
-        setFloorplanName(fp.name || "Home Floorplan");
-        setSavedLayout(fp.layout_json || DEFAULT_LAYOUT);
-        if (!hasUnsavedChanges) {
-          setDraftLayout(fp.layout_json || DEFAULT_LAYOUT);
+    let cancelled = false;
+    fetchActiveFloorplan()
+      .then((fpData) => {
+        if (cancelled) return;
+        setFloorplanName(fpData.floorplan.name || "Home Floorplan");
+        setSavedLayout(fpData.floorplan.layout_json || DEFAULT_LAYOUT);
+        setDraftLayout(fpData.floorplan.layout_json || DEFAULT_LAYOUT);
+        onDevicesChange(fpData.devices || []);
+        onEventsChange(fpData.household_events || []);
+        setHasUnsavedChanges(false);
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          showToast("error", err instanceof Error ? err.message : "Failed to load floorplan state");
         }
-        showToast("info", "Floorplan updated live from another session.");
-      },
-      onApprovalRequired: (req) => {
-        setPendingApprovals((prev) => {
-          if (prev.some((p) => p.id === req.id)) return prev;
-          return [req, ...prev];
-        });
-        showToast("warn", `Red-Light approval required: ${req.action}`);
-      },
-      onHouseholdAnomaly: (anom) => {
-        const msg =
-          typeof anom.reason === "string"
-            ? anom.reason
-            : typeof anom.message === "string"
-              ? anom.message
-              : "Unusual household activity detected";
-        showToast("warn", `Anomaly alert: ${msg}`);
-        setEvents((prev) =>
-          [
-            {
-              source_app: "Jarvis Anomaly Guard",
-              package_name: "jarvis.anomaly",
-              title: "Household Anomaly",
-              body: msg,
-              event_type: "anomaly",
-              created_at: new Date().toISOString(),
-            },
-            ...prev,
-          ].slice(0, 30),
-        );
-      },
-    });
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
     return () => {
-      socket.disconnect();
+      cancelled = true;
     };
-  }, [token, hasUnsavedChanges, showToast]);
+  }, [onDevicesChange, onEventsChange, showToast]);
+
+  useEffect(() => {
+    if (!latestFloorplanPush) return;
+    setFloorplanName(latestFloorplanPush.name || "Home Floorplan");
+    setSavedLayout(latestFloorplanPush.layout_json || DEFAULT_LAYOUT);
+    if (!hasUnsavedChanges) {
+      setDraftLayout(latestFloorplanPush.layout_json || DEFAULT_LAYOUT);
+    }
+  }, [latestFloorplanPush, hasUnsavedChanges]);
 
   const deviceByKey = useMemo(() => {
     const map = new Map<string, IoTDevice>();
@@ -288,6 +250,22 @@ export function FloorplanWorkspace({ token, user, onLogout }: FloorplanWorkspace
     }
     return map;
   }, [devices]);
+
+  const onlineCount = useMemo(() => devices.filter((d) => d.is_online).length, [devices]);
+  const activeCountTotal = useMemo(
+    () => devices.filter((d) => isDeviceActive(d)).length,
+    [devices],
+  );
+  const latestLockEvent = useMemo(() => {
+    return (
+      events.find((ev) => {
+        const hay = `${ev.event_type} ${ev.title} ${ev.package_name}`.toLowerCase();
+        return hay.includes("lock") || hay.includes("door");
+      }) ||
+      events[0] ||
+      null
+    );
+  }, [events]);
 
   const inspectedRoom = useMemo(
     () => savedLayout.rooms.find((r) => r.id === inspectedRoomId) || null,
@@ -454,7 +432,7 @@ export function FloorplanWorkspace({ token, user, onLogout }: FloorplanWorkspace
       const res = await saveActiveFloorplan(floorplanName, draftLayout);
       setSavedLayout(res.floorplan.layout_json);
       setDraftLayout(res.floorplan.layout_json);
-      setDevices(res.devices);
+      onDevicesChange(res.devices);
       setHasUnsavedChanges(false);
       showToast("info", "2D floorplan saved and synced across household screens.");
     } catch (err) {
@@ -502,17 +480,13 @@ export function FloorplanWorkspace({ token, user, onLogout }: FloorplanWorkspace
 
     const res = await controlDevice(device.device_key, nextState, overrideObserveOnly);
     if (res.requires_approval && res.approval_request) {
-      setPendingApprovals((prev) =>
-        prev.some((p) => p.id === res.approval_request!.id)
-          ? prev
-          : [res.approval_request!, ...prev],
-      );
+      onApprovalCreated(res.approval_request);
       showToast("warn", "Red-Light approval request created for smart lock action.");
       return;
     }
     if (res.device) {
-      setDevices((prev) =>
-        prev.map((d) => (d.device_key === res.device!.device_key ? res.device! : d)),
+      onDevicesChange(
+        devices.map((d) => (d.device_key === res.device!.device_key ? res.device! : d)),
       );
     }
   }
@@ -522,8 +496,8 @@ export function FloorplanWorkspace({ token, user, onLogout }: FloorplanWorkspace
       device.autonomy_mode === "observe_only" ? "autonomous" : "observe_only";
     try {
       const res = await updateDeviceMetadata(device.device_key, { autonomy_mode: nextMode });
-      setDevices((prev) =>
-        prev.map((d) => (d.device_key === res.device.device_key ? res.device : d)),
+      onDevicesChange(
+        devices.map((d) => (d.device_key === res.device.device_key ? res.device : d)),
       );
       showToast("info", `${device.name} switched to ${nextMode}.`);
     } catch (err) {
@@ -534,18 +508,8 @@ export function FloorplanWorkspace({ token, user, onLogout }: FloorplanWorkspace
     }
   }
 
-  async function handleResolveApproval(approvalId: number, approved: boolean) {
-    try {
-      await resolveApproval(approvalId, approved);
-      setPendingApprovals((prev) => prev.filter((p) => p.id !== approvalId));
-      showToast("info", approved ? "Action approved." : "Action rejected.");
-    } catch (err) {
-      showToast("error", err instanceof Error ? err.message : "Approval resolution failed");
-    }
-  }
-
   return (
-    <div className="flex min-h-screen flex-col bg-[#090d16] text-slate-100">
+    <div className="flex flex-1 flex-col gap-3 p-3">
       <input
         ref={fileInputRef}
         type="file"
@@ -554,122 +518,103 @@ export function FloorplanWorkspace({ token, user, onLogout }: FloorplanWorkspace
         onChange={handleImageSelected}
       />
 
-      {/* Compact single-row header (< 12% viewport height) */}
-      <header className="sticky top-0 z-20 flex h-14 items-center justify-between gap-3 border-b border-slate-800/90 bg-slate-950/90 px-4 backdrop-blur">
-        <div className="flex items-center gap-2.5">
-          <div className="flex h-8 w-8 items-center justify-center rounded-lg border border-sky-500/30 bg-sky-500/10 text-sky-400">
-            <Radar className="h-4 w-4" />
-          </div>
-          <div className="leading-tight">
-            <div className="flex items-center gap-2 text-sm font-semibold text-slate-100">
-              <span>{floorplanName}</span>
-              <span
-                className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-medium ${
-                  socketConnected
-                    ? "bg-emerald-500/15 text-emerald-300"
-                    : "bg-slate-800 text-slate-400"
-                }`}
-              >
-                {socketConnected ? (
-                  <Wifi className="h-2.5 w-2.5" />
-                ) : (
-                  <WifiOff className="h-2.5 w-2.5" />
-                )}
-                {socketConnected ? "Live" : "Syncing"}
-              </span>
-            </div>
-          </div>
+      {/* Compact status strip + mode controls */}
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-slate-800 bg-slate-900/75 px-3.5 py-2">
+        <div className="flex flex-wrap items-center gap-2 text-xs">
+          <span className="font-semibold text-slate-100">{floorplanName}</span>
+          <span className="rounded-full bg-emerald-500/15 px-2 py-0.5 text-[11px] text-emerald-300">
+            {onlineCount}/{devices.length} online · {activeCountTotal} active
+          </span>
+          {latestLockEvent && (
+            <span className="hidden items-center gap-1 rounded-full bg-slate-800 px-2.5 py-0.5 text-[11px] text-slate-300 sm:inline-flex">
+              <Lock className="h-3 w-3 text-amber-400" />
+              {latestLockEvent.title}
+            </span>
+          )}
         </div>
 
-        <nav className="flex items-center gap-1 rounded-xl border border-slate-800 bg-slate-900/90 p-1">
-          <button
-            type="button"
-            onClick={() => setMode("radar")}
-            className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
-              mode === "radar"
-                ? "bg-sky-500/20 text-sky-300"
-                : "text-slate-400 hover:text-slate-200"
-            }`}
-          >
-            <Activity className="h-3.5 w-3.5" />
-            <span className="hidden sm:inline">Live Home Radar</span>
-            <span className="sm:hidden">Radar</span>
-          </button>
-          {canEdit && (
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="flex items-center gap-1 rounded-xl border border-slate-800 bg-slate-950/90 p-0.5">
             <button
               type="button"
-              onClick={() => setMode("editor")}
-              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
-                mode === "editor"
+              onClick={() => setMode("radar")}
+              className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition ${
+                mode === "radar"
                   ? "bg-sky-500/20 text-sky-300"
                   : "text-slate-400 hover:text-slate-200"
               }`}
             >
-              <PencilRuler className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">2D Studio Editor</span>
-              <span className="sm:hidden">Editor</span>
+              <Activity className="h-3.5 w-3.5" />
+              Radar
             </button>
-          )}
-        </nav>
+            {canEdit && (
+              <button
+                type="button"
+                onClick={() => setMode("editor")}
+                className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition ${
+                  mode === "editor"
+                    ? "bg-sky-500/20 text-sky-300"
+                    : "text-slate-400 hover:text-slate-200"
+                }`}
+              >
+                <PencilRuler className="h-3.5 w-3.5" />
+                2D Editor
+              </button>
+            )}
+          </div>
 
-        <div className="flex items-center gap-2">
           {canEdit && mode === "editor" && (
             <>
               <button
                 type="button"
                 disabled={extracting}
                 onClick={() => fileInputRef.current?.click()}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs font-medium text-slate-200 transition hover:border-sky-500/50 hover:text-sky-300 disabled:opacity-60"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-xs font-medium text-slate-200 transition hover:border-sky-500/50 hover:text-sky-300 disabled:opacity-60"
               >
                 <Upload className="h-3.5 w-3.5" />
-                <span className="hidden md:inline">
-                  {extracting ? "Extracting..." : "Photo/Sketch to 2D"}
-                </span>
+                {extracting ? "Extracting..." : "Photo/Sketch to 2D"}
               </button>
               <button
                 type="button"
                 disabled={saving}
-                onClick={handleSaveLayout}
-                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+                onClick={() => void handleSaveLayout()}
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1 text-xs font-semibold transition ${
                   hasUnsavedChanges
                     ? "bg-sky-500 text-slate-950 hover:bg-sky-400"
                     : "border border-slate-700 bg-slate-800 text-slate-200 hover:bg-slate-700"
                 } disabled:opacity-60`}
               >
                 <Save className="h-3.5 w-3.5" />
-                <span>{saving ? "Saving..." : "Save"}</span>
+                {saving ? "Saving..." : "Save"}
               </button>
             </>
           )}
+        </div>
+      </div>
 
-          {pendingApprovals.length > 0 && (
-            <span className="inline-flex items-center gap-1 rounded-lg border border-amber-500/30 bg-amber-500/15 px-2 py-1 text-[11px] font-medium text-amber-300">
-              <ShieldAlert className="h-3.5 w-3.5" />
-              {pendingApprovals.length}
-            </span>
-          )}
-
-          <div className="hidden items-center gap-1.5 rounded-lg border border-slate-800 bg-slate-900 px-2.5 py-1 text-xs text-slate-300 sm:flex">
-            <span>{user.display_name || user.username}</span>
-            <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-sky-300">
-              {user.role}
+      {/* Subtle dismissible anomaly banner for admins */}
+      {user.role === "admin" && anomalies.length > 0 && (
+        <div className="flex items-center justify-between gap-2 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3.5 py-2 text-xs text-amber-200">
+          <div className="flex items-center gap-2 min-w-0">
+            <ShieldAlert className="h-4 w-4 shrink-0 text-amber-400" />
+            <span className="truncate">
+              <strong>Anomaly Alert:</strong> {anomalies[0].reason}
             </span>
           </div>
-
           <button
             type="button"
-            onClick={onLogout}
-            aria-label="Sign out"
-            className="rounded-lg border border-slate-800 bg-slate-900 p-1.5 text-slate-400 transition hover:bg-slate-800 hover:text-slate-100"
+            onClick={() => onDismissAnomaly(anomalies[0].id)}
+            aria-label="Dismiss anomaly alert"
+            className="rounded p-0.5 text-amber-300 hover:bg-amber-500/20"
           >
-            <LogOut className="h-4 w-4" />
+            <X className="h-3.5 w-3.5" />
           </button>
         </div>
-      </header>
+      )}
 
       {toast && (
         <div
-          className={`fixed bottom-4 right-4 z-50 max-w-sm rounded-xl border px-4 py-2.5 text-xs shadow-xl backdrop-blur ${
+          className={`fixed bottom-20 right-4 z-40 max-w-sm rounded-xl border px-4 py-2.5 text-xs shadow-xl backdrop-blur md:bottom-4 ${
             toast.kind === "error"
               ? "border-rose-500/40 bg-rose-950/90 text-rose-200"
               : toast.kind === "warn"
@@ -681,7 +626,7 @@ export function FloorplanWorkspace({ token, user, onLogout }: FloorplanWorkspace
         </div>
       )}
 
-      <main className="flex flex-1 flex-col gap-3 p-3 lg:flex-row">
+      <div className="flex flex-1 flex-col gap-3 lg:flex-row">
         {/* Floorplan SVG Stage */}
         <section
           className="relative flex flex-1 flex-col overflow-hidden rounded-2xl border border-slate-800/90 bg-slate-950/80 shadow-inner"
@@ -739,7 +684,7 @@ export function FloorplanWorkspace({ token, user, onLogout }: FloorplanWorkspace
               <svg
                 ref={svgRef}
                 viewBox={`0 0 ${canvasW} ${canvasH}`}
-                className="h-auto max-h-[76vh] w-full select-none rounded-xl border border-slate-800/80 bg-[#070b14]"
+                className="h-auto max-h-[68vh] w-full select-none rounded-xl border border-slate-800/80 bg-[#070b14]"
                 onPointerMove={handlePointerMove}
                 onPointerUp={handlePointerUp}
                 onPointerLeave={handlePointerUp}
@@ -769,7 +714,6 @@ export function FloorplanWorkspace({ token, user, onLogout }: FloorplanWorkspace
 
                 <rect width={canvasW} height={canvasH} fill="url(#editor-grid)" />
 
-                {/* Rooms */}
                 {activeLayout.rooms.map((room) => {
                   const isSelected = mode === "editor" && selectedRoomId === room.id;
                   const activeCount = devices.filter((d) => {
@@ -894,7 +838,6 @@ export function FloorplanWorkspace({ token, user, onLogout }: FloorplanWorkspace
                   );
                 })}
 
-                {/* Device Pins */}
                 {activeLayout.device_pins.map((pin) => {
                   const dev = deviceByKey.get(pin.device_key);
                   const active = dev ? isDeviceActive(dev) : false;
@@ -942,12 +885,15 @@ export function FloorplanWorkspace({ token, user, onLogout }: FloorplanWorkspace
                         stroke={glow}
                         strokeWidth={active ? 2.8 : 1.6}
                       />
-                      <foreignObject x={-9} y={-9} width={18} height={18} className="pointer-events-none">
+                      <foreignObject
+                        x={-9}
+                        y={-9}
+                        width={18}
+                        height={18}
+                        className="pointer-events-none"
+                      >
                         <div className="flex h-full w-full items-center justify-center">
-                          <Icon
-                            style={{ color: glow }}
-                            className="h-3.5 w-3.5"
-                          />
+                          <Icon style={{ color: glow }} className="h-3.5 w-3.5" />
                         </div>
                       </foreignObject>
                       <text
@@ -992,8 +938,8 @@ export function FloorplanWorkspace({ token, user, onLogout }: FloorplanWorkspace
           </footer>
         </section>
 
-        {/* Right Sidebar: Editor Controls or Radar Overview */}
-        {mode === "editor" && canEdit ? (
+        {/* Right Sidebar: Editor Controls */}
+        {mode === "editor" && canEdit && (
           <aside className="flex w-full flex-col gap-3 lg:w-80">
             <div className="rounded-2xl border border-slate-800 bg-slate-900/75 p-4">
               <div className="mb-3 flex items-center justify-between">
@@ -1093,7 +1039,9 @@ export function FloorplanWorkspace({ token, user, onLogout }: FloorplanWorkspace
                           }))
                         }
                         className={`h-6 w-6 rounded-full border-2 transition ${
-                          selectedRoom.color === swatch ? "border-white scale-110" : "border-transparent"
+                          selectedRoom.color === swatch
+                            ? "scale-110 border-white"
+                            : "border-transparent"
                         }`}
                         style={{ backgroundColor: swatch }}
                       />
@@ -1109,7 +1057,7 @@ export function FloorplanWorkspace({ token, user, onLogout }: FloorplanWorkspace
               </h3>
               {devices.length === 0 ? (
                 <p className="text-xs text-slate-500">
-                  No IoT devices registered yet. Add them via `/api/iot/devices`.
+                  No IoT devices registered yet. Add them from the Admin Panel.
                 </p>
               ) : (
                 <div className="space-y-2">
@@ -1126,7 +1074,7 @@ export function FloorplanWorkspace({ token, user, onLogout }: FloorplanWorkspace
                         className="rounded-xl border border-slate-800 bg-slate-950/90 p-2.5 text-xs transition hover:border-sky-500/40"
                       >
                         <div className="flex items-center justify-between gap-2">
-                          <span className="font-medium text-slate-200 truncate">{dev.name}</span>
+                          <span className="truncate font-medium text-slate-200">{dev.name}</span>
                           {pinned ? (
                             <button
                               type="button"
@@ -1158,7 +1106,7 @@ export function FloorplanWorkspace({ token, user, onLogout }: FloorplanWorkspace
                           <span className="text-[10px] text-slate-500">{dev.category}</span>
                           <button
                             type="button"
-                            onClick={() => handleToggleAutonomy(dev)}
+                            onClick={() => void handleToggleAutonomy(dev)}
                             className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium transition ${
                               observeOnly
                                 ? "bg-amber-500/15 text-amber-300 hover:bg-amber-500/25"
@@ -1176,8 +1124,8 @@ export function FloorplanWorkspace({ token, user, onLogout }: FloorplanWorkspace
               )}
             </div>
           </aside>
-        ) : null}
-      </main>
+        )}
+      </div>
 
       <RoomInspectorDrawer
         room={inspectedRoom}
@@ -1186,7 +1134,7 @@ export function FloorplanWorkspace({ token, user, onLogout }: FloorplanWorkspace
         canControl={canEdit}
         onClose={() => setInspectedRoomId(null)}
         onToggleDevice={handleToggleDevice}
-        onResolveApproval={handleResolveApproval}
+        onResolveApproval={onResolveApproval}
       />
     </div>
   );

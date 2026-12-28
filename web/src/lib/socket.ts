@@ -1,9 +1,11 @@
 import { io, type Socket } from "socket.io-client";
 import type {
   ApprovalRequest,
+  FamilyBoardItem,
   FloorplanRecord,
   HouseholdEvent,
   IoTDevice,
+  RelayOutcome,
 } from "../types";
 
 export interface RadarSocketHandlers {
@@ -13,6 +15,12 @@ export interface RadarSocketHandlers {
   onFloorplanUpdated: (floorplan: FloorplanRecord) => void;
   onApprovalRequired: (approval: ApprovalRequest) => void;
   onHouseholdAnomaly: (anomaly: Record<string, unknown>) => void;
+  onFamilyBoardUpdated?: (payload: {
+    action?: string;
+    item_id?: number;
+    item?: FamilyBoardItem;
+  }) => void;
+  onAgentRelayUpdate?: (payload: RelayOutcome) => void;
 }
 
 export function connectRadarSocket(
@@ -59,6 +67,21 @@ export function connectRadarSocket(
   socket.on("household_anomaly", (payload: Record<string, unknown>) => {
     if (payload) {
       handlers.onHouseholdAnomaly(payload);
+    }
+  });
+
+  socket.on(
+    "family_board_updated",
+    (payload: { action?: string; item_id?: number; item?: FamilyBoardItem }) => {
+      if (payload && handlers.onFamilyBoardUpdated) {
+        handlers.onFamilyBoardUpdated(payload);
+      }
+    },
+  );
+
+  socket.on("agent_relay_update", (payload: RelayOutcome) => {
+    if (payload && handlers.onAgentRelayUpdate) {
+      handlers.onAgentRelayUpdate(payload);
     }
   });
 
