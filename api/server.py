@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any
+from urllib.parse import unquote
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -51,6 +53,7 @@ def create_fastapi_app(
     anomaly_detector: HouseholdAnomalyDetector | None = None,
     floorplan_extractor: FloorplanVisionExtractor | None = None,
     handshake_manager: AgentHandshakeManager | None = None,
+    web_dist_dir: Path | None = None,
 ) -> FastAPI:
     """Create the configured FastAPI application with attached Socket.IO server, IoT manager, and DB state."""
     orch = orchestrator or JarvisOrchestrator()
@@ -130,7 +133,7 @@ def create_fastapi_app(
 
     @api.get("/api/health", tags=["health"])
     def healthcheck() -> dict[str, str]:
-        return {"status": "ok", "service": settings.PROJECT_NAME}
+        return {"status": "ok"}
 
     api.include_router(auth_router)
     api.include_router(core_router)
@@ -139,7 +142,7 @@ def create_fastapi_app(
     api.include_router(iot_router)
     api.include_router(floorplan_router)
 
-    web_dist = settings.BASE_DIR / "web" / "dist"
+    web_dist = Path(web_dist_dir) if web_dist_dir is not None else (settings.BASE_DIR / "web" / "dist")
     if web_dist.is_dir():
         assets_dir = web_dist / "assets"
         if assets_dir.is_dir():
@@ -149,13 +152,31 @@ def create_fastapi_app(
 
         @api.get("/{full_path:path}", include_in_schema=False)
         def serve_pwa_spa(full_path: str):
-            if full_path == "api" or full_path.startswith("api/"):
-                raise HTTPException(status_code=404, detail="API endpoint not found")
+            decoded = unquote(unquote(full_path))
+            normalized = decoded.lstrip("/")
+            if (
+                normalized == "api"
+                or normalized.startswith("api/")
+                or normalized == "socket.io"
+                or normalized.startswith("socket.io/")
+            ):
+                raise HTTPException(status_code=404, detail="Not found")
+
+            if "\\" in decoded or "\x00" in decoded:
+                raise HTTPException(status_code=403, detail="Forbidden path")
+
+            parts = [p for p in decoded.split("/") if p]
+            if any(p == ".." for p in parts):
+                raise HTTPException(status_code=403, detail="Forbidden path")
+
             if full_path:
-                candidate = (web_dist / full_path).resolve()
-                if candidate.is_relative_to(web_dist_resolved) and candidate.is_file():
+                candidate = (web_dist_resolved / normalized).resolve()
+                if not candidate.is_relative_to(web_dist_resolved):
+                    raise HTTPException(status_code=403, detail="Forbidden path")
+                if candidate.is_file():
                     return FileResponse(str(candidate))
-            index_file = web_dist / "index.html"
+
+            index_file = web_dist_resolved / "index.html"
             if index_file.is_file():
                 return FileResponse(str(index_file))
             raise HTTPException(status_code=404, detail="Frontend build not found")
@@ -172,6 +193,7 @@ def create_asgi_app(
     anomaly_detector: HouseholdAnomalyDetector | None = None,
     floorplan_extractor: FloorplanVisionExtractor | None = None,
     handshake_manager: AgentHandshakeManager | None = None,
+    web_dist_dir: Path | None = None,
 ) -> socketio.ASGIApp:
     """Wrap FastAPI with Socket.IO ASGIApp for Uvicorn / Hypercorn."""
     api = create_fastapi_app(
@@ -183,6 +205,7 @@ def create_asgi_app(
         anomaly_detector=anomaly_detector,
         floorplan_extractor=floorplan_extractor,
         handshake_manager=handshake_manager,
+        web_dist_dir=web_dist_dir,
     )
     return socketio.ASGIApp(api.state.sio, other_asgi_app=api)
 

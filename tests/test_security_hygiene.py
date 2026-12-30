@@ -25,6 +25,7 @@ EXCLUDED_DIRS = {
     "node_modules",
     "dist",
     "build",
+    ".gradle",
 }
 
 EXCLUDED_EXTENSIONS = {
@@ -109,6 +110,13 @@ def test_gitignore_excludes_sensitive_paths():
         "web/dist/",
         "*.tsbuildinfo",
         "web/tsconfig.tsbuildinfo",
+        "tablet-bridge/.gradle/",
+        "tablet-bridge/build/",
+        "tablet-bridge/app/build/",
+        "tablet-bridge/local.properties",
+        "*.apk",
+        "*.jks",
+        "*.keystore",
     }
     missing = sorted(required_entries - lines)
     assert not missing, f".gitignore is missing required security/hygiene entries: {missing}"
@@ -188,11 +196,21 @@ def test_deploy_script_and_modular_scaffolding():
 
 
 def test_git_never_tracks_uploads_or_web_build_artifacts():
-    """Confirm uploads/, web/node_modules/, and web/dist/ contain zero Git-tracked files."""
+    """Confirm runtime uploads, web builds, and Android build/keystore artifacts contain zero Git-tracked files."""
     if not (REPO_ROOT / ".git").exists():
         return
     result = subprocess.run(
-        ["git", "ls-files", "uploads/", "web/node_modules/", "web/dist/"],
+        [
+            "git",
+            "ls-files",
+            "uploads/",
+            "web/node_modules/",
+            "web/dist/",
+            "tablet-bridge/.gradle/",
+            "tablet-bridge/build/",
+            "tablet-bridge/app/build/",
+            "tablet-bridge/local.properties",
+        ],
         cwd=str(REPO_ROOT),
         capture_output=True,
         text=True,

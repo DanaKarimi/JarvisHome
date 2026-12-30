@@ -204,8 +204,52 @@ def test_heartbeat_renders_health_outage_and_recovery_deterministically(tmp_path
     hb.consume_scanner_queue()
     assert len(sent_messages) == 2
     assert "هشدار قطع ارتباط اسکنر کریپتو" in sent_messages[0][1]
-    assert "6 ساعت" in sent_messages[0][1]
+    assert "6 نوبت ۴ ساعته" in sent_messages[0][1]
     assert "مجدداً برقرار شد" in sent_messages[1][1]
+
+
+def test_heartbeat_renders_position_exit_alert_and_donchian_signal(tmp_path: Path):
+    qdir = tmp_path / "scanner_queue"
+    qdir.mkdir(parents=True)
+    exit_ev = {
+        "event_type": "position_exit_alert",
+        "strategy": "donchian_4h_20_10",
+        "symbol": "SOL/USDT:USDT",
+        "direction": "LONG",
+        "exit_reason": "DONCHIAN_10_EXIT",
+        "entry": 120.0,
+        "exit_price": 138.0,
+        "gross_r": 3.0,
+        "net_r": 2.97,
+        "hold_hours": 44.0,
+        "open_positions_count": 0,
+        "max_open_positions": 2,
+        "scorecard": {"win_rate": 50.0, "total_net_r": 2.97, "avg_r": 1.485},
+        "tradingview_url": "https://www.tradingview.com/chart/?symbol=BINANCE:SOLUSDT.P",
+    }
+    (qdir / "event_exit.json").write_text(json.dumps(exit_ev), encoding="utf-8")
+
+    sent = []
+
+    def fail_llm(*args, **kwargs):
+        raise AssertionError("No LLM call allowed")
+
+    dummy_mem = _DummyMemory(users=[{"id": 1, "username": "dana", "display_name": "Dana", "telegram_id": 123456789}])
+    hb = CognitiveHeartbeat(
+        memory_manager=dummy_mem,
+        governor=object(),
+        trace_manager=_DummyTraces(),
+        family_board=object(),
+        brain_router=BrainRouter(memory_manager=dummy_mem, llm_caller=fail_llm),
+        scanner_queue_dir=qdir,
+        telegram_sender=lambda cid, txt: (sent.append((cid, txt)), True)[1],
+    )
+    hb.consume_scanner_queue()
+    assert len(sent) == 1
+    assert "4h Donchian 20/10" in sent[0][1]
+    assert "شکست کانال ۱۰ کندلی خلاف جهت" in sent[0][1]
+    assert "+2.97R" in sent[0][1]
+    assert "Avg R: +1.485R" in sent[0][1]
 
 
 def test_orchestrator_compound_crypto_routing_positive_and_negative():

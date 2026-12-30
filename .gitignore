@@ -40,7 +40,12 @@ web/dist/
 *.tsbuildinfo
 web/tsconfig.tsbuildinfo
 tablet-bridge/build/
+tablet-bridge/app/build/
 tablet-bridge/.gradle/
+tablet-bridge/local.properties
+*.apk
+*.jks
+*.keystore
 
 # OS & Editor Artifacts
 .DS_Store

@@ -168,52 +168,58 @@ class CryptoScannerTool(BaseTool):
         sc = data.get("scorecard") or {}
         majors = data.get("qualified_majors") or []
         memes = data.get("qualified_memes") or []
-        near_misses = data.get("near_misses") or []
+        open_positions = data.get("open_positions") or []
+        max_open = (data.get("config") or {}).get("max_open_positions", 2)
         irst_time = _to_tehran_str(data.get("generated_at_tehran") or data.get("generated_at_utc"))
+        btc_1d_bias = data.get("btc_1d_bias")
 
-        title = header or f"📊 گزارش آخرین اسکن ساعتی بازار کریپتو ({irst_time})"
+        title = header or f"📊 گزارش استراتژی 4h Donchian 20/10 ({irst_time})"
         lines = [
             title,
-            f"• رژیم بیت‌کوین: {btc.get('regime', 'N/A')} | قیمت: ${_fmt_price(b.get('close'))}",
-            f"• RSI(1h): {b.get('rsi14', 'N/A')} | RSI(4h): {h.get('rsi14', 'N/A')} | فاندینگ: {float(btc.get('funding_rate_pct') or 0.0):+.4f}%",
+            f"• رژیم بیت‌کوین: {btc.get('regime', 'N/A')} | روند روزانه (1d EMA): {btc_1d_bias or 'NEUTRAL'} | قیمت: ${_fmt_price(h.get('close') or b.get('close'))}",
+            f"• RSI(4h): {h.get('rsi14', 'N/A')} | فاندینگ: {float(btc.get('funding_rate_pct') or 0.0):+.4f}% | معاملات باز: {sc.get('open', len(open_positions))}/{max_open}",
         ]
         if btc.get("funding_warning"):
             lines.append(f"⚠️ {btc['funding_warning']}")
 
-        if data.get("choppy_blocked"):
-            lines.append("• وضعیت سیگنال‌ها: بازار در حالت Choppy (رنج و پرریسک) است — بدون ورود (۰ سیگنال).")
-        elif majors or memes:
+        if open_positions:
             lines.append("")
-            lines.append(f"🔥 سیگنال‌های تاییدشده ({len(majors) + len(memes)}):")
+            lines.append(f"🔓 پوزیشن‌های باز فعلی ({len(open_positions)}/{max_open}):")
+            for p in open_positions:
+                ex_lvl = _fmt_price(p.get("current_exit_level")) if p.get("current_exit_level") is not None else "N/A"
+                lines.append(
+                    f"• {_ticker(p['symbol'])} {p['direction']} | ورود: {_fmt_price(p.get('entry'))} | "
+                    f"SL: {_fmt_price(p.get('sl'))} | سطح خروج ۱۰ کندلی فعلی: {ex_lvl}\n"
+                    f"  {p.get('tradingview_url', '')}"
+                )
+
+        if majors or memes:
+            lines.append("")
+            lines.append(f"🔥 سیگنال‌های شکست جدید ({len(majors) + len(memes)}):")
             for s in majors + memes:
                 pos = (s.get("position_size") or {}).get("position_usdt", s.get("position_usdt", 0))
-                lines.append(
-                    f"• {_ticker(s['symbol'])} {s['direction']} ({s.get('trigger', '')})\n"
-                    f"  Entry: {_fmt_price(s.get('entry'))} | SL: {_fmt_price(s.get('sl'))} | "
-                    f"TP1: {_fmt_price(s.get('tp1'))} | TP2: {_fmt_price(s.get('tp2'))} | "
-                    f"Size: ${float(pos or 0):.2f}\n"
-                    f"  {s.get('tradingview_url', '')}"
-                )
+                ex_lvl = s.get("current_exit_level")
+                if ex_lvl is not None:
+                    lines.append(
+                        f"• {_ticker(s['symbol'])} {s['direction']} | ورود: {_fmt_price(s.get('entry'))} | "
+                        f"SL: {_fmt_price(s.get('sl'))} | خروج ۱۰ کندلی: {_fmt_price(ex_lvl)} | Size: ${float(pos or 0):.2f}\n"
+                        f"  {s.get('tradingview_url', '')}"
+                    )
+                else:
+                    lines.append(
+                        f"• {_ticker(s['symbol'])} {s['direction']} ({s.get('trigger', '')})\n"
+                        f"  Entry: {_fmt_price(s.get('entry'))} | SL: {_fmt_price(s.get('sl'))} | "
+                        f"TP1: {_fmt_price(s.get('tp1'))} | TP2: {_fmt_price(s.get('tp2'))} | Size: ${float(pos or 0):.2f}\n"
+                        f"  {s.get('tradingview_url', '')}"
+                    )
         else:
-            lines.append("• سیگنال قطعی (Track A / Track B): موردی یافت نشد.")
-
-        if near_misses:
-            lines.append("")
-            lines.append(f"👀 نزدیک به سیگنال (Near-Miss PF 1.15–1.30: {len(near_misses)}):")
-            for nm in near_misses[:3]:
-                pos = (nm.get("position_size") or {}).get("position_usdt", nm.get("position_usdt", 0))
-                lines.append(
-                    f"• {_ticker(nm['symbol'])} {nm['direction']} (PF {nm.get('best_profit_factor', nm.get('best_pf', 0)):.2f}, {nm.get('trades', 0)}t)\n"
-                    f"  Entry: {_fmt_price(nm.get('entry'))} | SL: {_fmt_price(nm.get('sl'))} | "
-                    f"TP1: {_fmt_price(nm.get('tp1'))} | TP2: {_fmt_price(nm.get('tp2'))} | "
-                    f"Size: ${float(pos or 0):.2f}\n"
-                    f"  {nm.get('tradingview_url', '')}"
-                )
+            lines.append("• سیگنال شکست جدید در این کندل ۴ ساعته: موردی یافت نشد.")
 
         wr = f"{sc['win_rate']:.1f}%" if sc.get("win_rate") is not None else "N/A"
         lines.append("")
         lines.append(
-            f"📈 ژورنال: Win Rate {wr} | برد: {sc.get('wins', 0)} | باخت: {sc.get('losses', 0)} | باز: {sc.get('open', 0)}"
+            f"📈 ژورنال: WR {wr} | برد: {sc.get('wins', 0)} | باخت: {sc.get('losses', 0)} | "
+            f"Net R: {float(sc.get('total_net_r') or 0.0):+.2f}R | Avg R: {float(sc.get('avg_r') or 0.0):+.3f}R"
         )
         return "\n".join(lines)
 
@@ -221,31 +227,42 @@ class CryptoScannerTool(BaseTool):
         trades = [
             e for e in entries
             if e.get("record_type", "signal") == "signal"
-            and e.get("status") in {"WIN_TP2", "WIN_TP1", "LOSS", "OPEN"}
+            and e.get("status") in {"WIN", "WIN_TP2", "WIN_TP1", "LOSS", "OPEN"}
         ]
-        wins_tp2 = sum(1 for e in trades if e.get("status") == "WIN_TP2")
-        wins_tp1 = sum(1 for e in trades if e.get("status") == "WIN_TP1")
-        wins = wins_tp2 + wins_tp1
+        wins = sum(1 for e in trades if e.get("status") in {"WIN", "WIN_TP2", "WIN_TP1"})
         losses = sum(1 for e in trades if e.get("status") == "LOSS")
         open_trades = [e for e in trades if e.get("status") == "OPEN"]
         closed = wins + losses
         wr = f"{(wins / closed * 100.0):.1f}%" if closed > 0 else "N/A (هنوز معامله بسته‌ای ثبت نشده)"
+        net_rs = [float(e["net_r"]) for e in trades if e.get("status") != "OPEN" and e.get("net_r") is not None]
+        total_net_r = sum(net_rs) if net_rs else 0.0
+        avg_r = (total_net_r / len(net_rs)) if net_rs else 0.0
         now_irst = _to_tehran_str(None)
 
         lines = [
-            f"📒 کارنامه و ژورنال سیگنال‌های کریپتو ({now_irst})",
-            f"• نرخ برد (Win Rate): {wr}",
-            f"• برد: {wins} (TP2: {wins_tp2} / TP1: {wins_tp1}) | باخت: {losses} | معاملات باز: {len(open_trades)}",
+            f"📒 کارنامه و ژورنال — استراتژی 4h Donchian 20/10 ({now_irst})",
+            f"• نرخ برد (Win Rate): {wr} | برد: {wins} | باخت: {losses}",
+            f"• Net R: {total_net_r:+.2f}R | Avg R: {avg_r:+.3f}R | معاملات باز: {len(open_trades)}/2",
             f"• کل سیگنال‌های ثبت‌شده: {len(trades)}",
         ]
+        if open_trades:
+            lines.append("")
+            lines.append("🔓 معاملات باز (سطح خروج ۱۰ کندلی فعلی):")
+            for t in open_trades:
+                ex_lvl = _fmt_price(t.get("current_exit_level")) if t.get("current_exit_level") is not None else "N/A"
+                lines.append(
+                    f"• {_ticker(t['symbol'])} {t['direction']} | ورود {_fmt_price(t.get('entry'))} | "
+                    f"SL {_fmt_price(t.get('sl'))} | خروج ۱۰ کندلی: {ex_lvl}"
+                )
         if trades:
             lines.append("")
             lines.append("🕒 ۵ سیگنال آخر ثبت‌شده:")
             for t in trades[-5:][::-1]:
                 t_irst = _to_tehran_str(t.get("timestamp_ms") or t.get("logged_at"))
+                r_str = f" ({float(t['net_r']):+.2f}R)" if t.get("net_r") is not None else ""
                 lines.append(
-                    f"• {_ticker(t['symbol'])} {t['direction']} [{t.get('status')}] ({t_irst}) | "
-                    f"Entry {_fmt_price(t.get('entry'))} | SL {_fmt_price(t.get('sl'))} | TP2 {_fmt_price(t.get('tp2'))}\n"
+                    f"• {_ticker(t['symbol'])} {t['direction']} [{t.get('status')}{r_str}] ({t_irst}) | "
+                    f"Entry {_fmt_price(t.get('entry'))} | SL {_fmt_price(t.get('sl'))}\n"
                     f"  {t.get('tradingview_url', '')}"
                 )
         return "\n".join(lines)

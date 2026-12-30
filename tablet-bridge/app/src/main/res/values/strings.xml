@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Jarvis Tablet Bridge</string>
+    <string name="listener_service_label">Jarvis Household Event Bridge</string>
+    <string name="hint_server_url">https://jarvis.example.com</string>
+    <string name="hint_device_token">Enter X-Device-Token</string>
+    <string name="hint_allowlist">com.tuya.smartlife, com.tuya.smart, com.quixhome.app</string>
+    <string name="label_allowlist_help">Strict opt-in allowlist (empty by default). Only listed smart-home package IDs are read or forwarded. Messaging, SMS, email, and banking apps are never read.</string>
+    <string name="btn_save">Save Configuration</string>
+    <string name="btn_preset_smart_home">Fill Example Smart-Home Presets</string>
+    <string name="btn_notification_access">Open Notification Access Settings</string>
+    <string name="btn_battery_settings">Battery / Doze Exemption Guidance</string>
+    <string name="btn_test_event">Send Test Lock Event</string>
+    <string name="btn_flush_queue">Retry Queued Events</string>
+</resources>

@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Allows local LAN HTTP traffic for self-hosted Jarvis deployments on home Wi-Fi.
+  HTTPS is always preferred when using a reverse proxy or Cloudflare Tunnel.
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true" />
+</network-security-config>

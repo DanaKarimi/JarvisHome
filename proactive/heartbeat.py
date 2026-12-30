@@ -49,6 +49,8 @@ def _persian_direction(direction: str) -> str:
 
 def _persian_trigger(trigger: str) -> str:
     t = str(trigger or "")
+    if "Donchian" in t:
+        return "شکست کانال ۲۰ کندلی دانچین (4h) هم‌جهت با روند روزانه"
     has_sweep = "Liquidity Sweep" in t
     has_pullback = "Pullback" in t
     if has_sweep and has_pullback:
@@ -346,20 +348,43 @@ class CognitiveHeartbeat:
         """Render a clean, 100% deterministic Persian Telegram card (zero LLM calls/hallucinations)."""
         etype = str(event.get("event_type", "signal_alert"))
 
+        if etype == "position_exit_alert":
+            ticker = str(event.get("symbol", "")).split("/")[0].replace(":USDT", "").upper()
+            direction_fa = _persian_direction(str(event.get("direction", "")))
+            reason_raw = str(event.get("exit_reason", ""))
+            reason_fa = "فعال شدن حد ضرر (SL)" if reason_raw == "SL_HIT" else "خروج پویا: شکست کانال ۱۰ کندلی خلاف جهت"
+            net_r = float(event.get("net_r") or 0.0)
+            gross_r = float(event.get("gross_r") or 0.0)
+            icon = "✅" if net_r > 0 else "🛑"
+            sc = event.get("scorecard") or {}
+            wr = f"{sc['win_rate']:.1f}%" if sc.get("win_rate") is not None else "N/A"
+            open_cnt = event.get("open_positions_count", sc.get("open", 0))
+            max_open = event.get("max_open_positions", 2)
+            return (
+                f"{icon} بسته شدن معامله تمرینی (4h Donchian 20/10)\n"
+                f"📌 ارز: {ticker} | جهت: {direction_fa}\n"
+                f"🔎 علت خروج: {reason_fa}\n"
+                f"• قیمت ورود: {_fmt_num(event.get('entry'))} ➔ قیمت خروج: {_fmt_num(event.get('exit_price'))}\n"
+                f"• نتیجه خالص: {net_r:+.2f}R (ناخالص {gross_r:+.2f}R) | مدت نگهداری: {event.get('hold_hours', 0)} ساعت\n"
+                f"• معاملات باز فعلی: {open_cnt}/{max_open}\n"
+                f"📈 کارنامه: WR {wr} | Net R: {float(sc.get('total_net_r') or 0.0):+.2f}R | Avg R: {float(sc.get('avg_r') or 0.0):+.3f}R\n"
+                f"• نمودار: {event.get('tradingview_url', '')}"
+            )
+
         if etype == "scanner_health_alert":
             status = str(event.get("status", "outage"))
             if status == "recovered":
                 prev = int(event.get("previous_failures") or 0)
                 return (
                     "✅ ارتباط اسکنر کریپتو مجدداً برقرار شد\n"
-                    f"• اسکن ساعتی پس از {prev} خطای متوالی دوباره با موفقیت انجام شد."
+                    f"• اسکن ۴ ساعته پس از {prev} خطای متوالی دوباره با موفقیت انجام شد."
                 )
             fails = int(event.get("consecutive_failures") or 0)
             last_err = str(event.get("last_error") or "خطای شبکه")[:160]
             last_ok = event.get("last_success_utc") or "نامشخص"
             return (
                 "⚠️ هشدار قطع ارتباط اسکنر کریپتو\n"
-                f"• تعداد خطای متوالی: {fails} ساعت پشت‌سرهم\n"
+                f"• تعداد خطای متوالی: {fails} نوبت ۴ ساعته ({fails * 4} ساعت)\n"
                 f"• آخرین اسکن موفق (UTC): {last_ok}\n"
                 f"• علت خطا: {last_err}\n"
                 "• لطفاً وضعیت نود VPN (Hiddify) را روی سرور بررسی کنید."
@@ -378,9 +403,9 @@ class CognitiveHeartbeat:
         if etype == "signal_alert":
             setups = (event.get("qualified_majors") or []) + (event.get("qualified_memes") or [])
             cards: list[str] = [
-                "🚨 سیگنال جدید فیوچرز بایننس (حالت تمرینی / Paper)",
+                "🚨 سیگنال جدید — استراتژی 4h Donchian 20/10 (تمرینی / Paper)",
                 f"📊 وضعیت بیت‌کوین: {btc_regime_fa} ({btc_price_str} | فاندینگ {btc_funding:+.4f}%)",
-                f"📂 معاملات باز فعلی: {open_str}",
+                f"📂 معاملات باز فعلی: {open_str} | ریسک: ۱٪ به ازای هر معامله (1x)",
             ]
             for s in setups[:1]:
                 ticker = str(s.get("ticker", ""))
@@ -393,29 +418,42 @@ class CognitiveHeartbeat:
                     sl_pct = abs(entry_val - sl_val) / entry_val * 100.0
                 sl_pct_str = f"{float(sl_pct):.2f}%" if sl_pct is not None else "N/A"
                 size_usdt = float(s.get("position_usdt") or 0.0)
-                pf = s.get("best_pf")
-                pf_str = f" | بک‌تست PF: {float(pf):.2f}" if pf is not None else ""
+                exit_lvl = s.get("current_exit_level")
 
-                cards.append(
-                    f"\n📌 ارز: {ticker} | جهت: {direction_fa}{pf_str}\n"
-                    f"🔎 دلیل ورود: {trigger_fa}\n"
-                    f"• قیمت ورود: {_fmt_num(entry_val)}\n"
-                    f"• حد ضرر (SL): {_fmt_num(sl_val)} ({sl_pct_str})\n"
-                    f"• حد سود اول (TP1): {_fmt_num(s.get('tp1'))}\n"
-                    f"• حد سود دوم (TP2): {_fmt_num(s.get('tp2'))}\n"
-                    f"• مبلغ پیشنهادی ورود (اهرم 1x): ${size_usdt:.2f}\n"
-                    f"• نمودار: {s.get('tradingview_url', '')}"
-                )
+                if s.get("strategy") == "donchian_4h_20_10" or exit_lvl is not None:
+                    cards.append(
+                        f"\n📌 ارز: {ticker} | جهت: {direction_fa}\n"
+                        f"🔎 دلیل ورود: {trigger_fa}\n"
+                        f"• قیمت ورود: {_fmt_num(entry_val)}\n"
+                        f"• حد ضرر اولیه (SL): {_fmt_num(sl_val)} ({sl_pct_str})\n"
+                        f"• خروج پویا: شکست کانال ۱۰ کندلی خلاف جهت (سطح فعلی: {_fmt_num(exit_lvl)})\n"
+                        f"• مبلغ پیشنهادی ورود (اهرم 1x): ${size_usdt:.2f}\n"
+                        f"• نمودار: {s.get('tradingview_url', '')}"
+                    )
+                else:
+                    pf = s.get("best_pf")
+                    pf_str = f" | بک‌تست PF: {float(pf):.2f}" if pf is not None else ""
+                    cards.append(
+                        f"\n📌 ارز: {ticker} | جهت: {direction_fa}{pf_str}\n"
+                        f"🔎 دلیل ورود: {trigger_fa}\n"
+                        f"• قیمت ورود: {_fmt_num(entry_val)}\n"
+                        f"• حد ضرر (SL): {_fmt_num(sl_val)} ({sl_pct_str})\n"
+                        f"• حد سود اول (TP1): {_fmt_num(s.get('tp1'))}\n"
+                        f"• حد سود دوم (TP2): {_fmt_num(s.get('tp2'))}\n"
+                        f"• مبلغ پیشنهادی ورود (اهرم 1x): ${size_usdt:.2f}\n"
+                        f"• نمودار: {s.get('tradingview_url', '')}"
+                    )
             return "\n".join(cards)
 
-        # daily_midnight_summary
+        # daily_midnight_summary (20:00 UTC / 23:30 IRST nightly recap)
         sc = event.get("scorecard") or {}
         wr = f"{sc['win_rate']:.1f}%" if sc.get("win_rate") is not None else "بدون معامله بسته"
         return (
-            f"🌙 جمع‌بندی نیمه‌شب بازار کریپتو ({event.get('generated_at_tehran', 'تهران 00:00')})\n"
+            f"🌙 جمع‌بندی شبانه بازار کریپتو — 4h Donchian 20/10 ({event.get('generated_at_tehran', 'تهران 23:30')})\n"
             f"• وضعیت بیت‌کوین: {btc_regime_fa} ({btc_price_str} | فاندینگ {btc_funding:+.4f}%)\n"
-            f"• وین‌ریت ژورنال: {wr} | برد: {sc.get('wins', 0)} | باخت: {sc.get('losses', 0)}\n"
-            f"• معاملات باز: {open_str} | سیگنال فعال این ساعت: {event.get('qualified_count', 0)}"
+            f"• وین‌ریت: {wr} | برد: {sc.get('wins', 0)} | باخت: {sc.get('losses', 0)}\n"
+            f"• Net R: {float(sc.get('total_net_r') or 0.0):+.2f}R | Avg R: {float(sc.get('avg_r') or 0.0):+.3f}R\n"
+            f"• معاملات باز: {open_str} | سیگنال جدید این نوبت: {event.get('qualified_count', 0)}"
         )
 
     def consume_scanner_queue(self, now: datetime | None = None) -> list[dict[str, Any]]:

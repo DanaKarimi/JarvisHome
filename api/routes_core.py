@@ -176,7 +176,7 @@ async def web_voice_chat(
         )
     if len(data) > MAX_VOICE_UPLOAD_BYTES:
         raise HTTPException(
-            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
             detail="Audio upload exceeds the 10 MB size limit.",
         )
 

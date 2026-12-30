@@ -193,7 +193,7 @@ async def extract_floorplan_from_image(
         )
     if len(data) > MAX_FLOORPLAN_UPLOAD_BYTES:
         raise HTTPException(
-            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
             detail="Floorplan image exceeds the 10 MB size limit.",
         )
 
